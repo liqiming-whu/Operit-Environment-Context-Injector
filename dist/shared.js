@@ -1,10 +1,15 @@
 "use strict";
 Object.defineProperty(exports, "__esModule", { value: true });
-exports.DEFAULT_SETTINGS = void 0;
+exports.DEFAULT_SETTINGS = exports.DEFAULT_CHARACTER_PROFILE = void 0;
 exports.getAppContext = getAppContext;
 exports.createAnniversaryId = createAnniversaryId;
+exports.normalizeCharacterProfile = normalizeCharacterProfile;
 exports.loadSettings = loadSettings;
 exports.saveSettings = saveSettings;
+exports.saveCharacterProfile = saveCharacterProfile;
+exports.importLegacyCharacter = importLegacyCharacter;
+exports.movePublicAnniversary = movePublicAnniversary;
+exports.resolveCharacterSettings = resolveCharacterSettings;
 exports.getInjectionEnabled = getInjectionEnabled;
 exports.setInjectionEnabled = setInjectionEnabled;
 exports.containsEnvironmentAttachment = containsEnvironmentAttachment;
@@ -21,7 +26,15 @@ const ATTACHMENT_ID_PREFIX = "environment_context_bundle_";
 const ATTACHMENT_FILE_PREFIX = "Environment:";
 const calendar_1 = require("./calendar");
 const wellbeing_1 = require("./wellbeing");
+exports.DEFAULT_CHARACTER_PROFILE = {
+    displayName: "", injectionMode: "default", birthdayEnabled: true, birthday: "",
+    cycleEnabled: false, cycleStartDate: "", cycleLength: 28, periodDuration: 5,
+    pregnancyEnabled: false, pregnancyStartDate: "", anniversariesEnabled: true,
+    anniversaries: [], showUserBirthday: true, showUserWellbeing: true,
+};
 exports.DEFAULT_SETTINGS = {
+    schemaVersion: 3, characterProfiles: {}, pendingLegacyCharacter: null,
+    userPregnancyStartDate: "", characterPregnancyStartDate: "",
     masterEnabled: false,
     persistInjectedContent: true,
     injectionTimeoutSeconds: 10,
@@ -100,19 +113,60 @@ function createAnniversaryId(anniversaries) {
         id = `${base}-${suffix}`;
     return id;
 }
-function sanitizeAnniversaries(value) {
+function sanitizeAnniversaries(value, limit = 100) {
     return (Array.isArray(value) ? value : []).map((event, index) => ({
         id: clean(event?.id || `event-${index}`, 80),
         name: clean(event?.name, 80),
         date: normalizeDateInput(event?.date),
         type: event?.type === "birthday" ? "birthday" : "anniversary",
-    })).filter(event => event.name && event.date).slice(0, 100);
+    })).filter(event => event.name && event.date).slice(0, limit);
 }
-function sanitizeSettings(input) {
+function normalizeCharacterProfile(value) {
+    const p = { ...exports.DEFAULT_CHARACTER_PROFILE, ...value };
+    return {
+        displayName: clean(p.displayName, 80),
+        injectionMode: p.injectionMode === "off" ? "off" : p.injectionMode === "on" ? "on" : "default",
+        birthdayEnabled: Boolean(p.birthdayEnabled), birthday: normalizeDateInput(p.birthday),
+        cycleEnabled: Boolean(p.cycleEnabled), cycleStartDate: normalizeFullDate(p.cycleStartDate),
+        cycleLength: clampInteger(p.cycleLength, 15, 60, 28), periodDuration: clampInteger(p.periodDuration, 1, 14, 5),
+        pregnancyEnabled: Boolean(p.pregnancyEnabled), pregnancyStartDate: normalizeFullDate(p.pregnancyStartDate),
+        anniversariesEnabled: Boolean(p.anniversariesEnabled), anniversaries: sanitizeAnniversaries(p.anniversaries),
+        showUserBirthday: Boolean(p.showUserBirthday), showUserWellbeing: Boolean(p.showUserWellbeing),
+    };
+}
+function normalizeProfiles(input) {
+    const result = Object.create(null);
+    if (input && typeof input === "object" && !Array.isArray(input)) {
+        for (const [id, profile] of Object.entries(input)) {
+            if (id && id === id.trim() && profile && typeof profile === "object" && !Array.isArray(profile))
+                result[id] = normalizeCharacterProfile(profile);
+        }
+    }
+    return result;
+}
+function legacyCharacter(input) {
+    if (!input || Number(input.schemaVersion) >= 3)
+        return input?.pendingLegacyCharacter ? normalizeCharacterProfile(input.pendingLegacyCharacter) : null;
+    if (!input.characterBirthday && !input.characterCycleStartDate && !(input.pregnancyOwner === "character" && input.pregnancyStartDate))
+        return null;
+    return normalizeCharacterProfile({
+        displayName: input.characterName, birthday: input.characterBirthday,
+        cycleEnabled: input.cycleEnabled, cycleStartDate: input.characterCycleStartDate,
+        cycleLength: input.characterCycleLength, periodDuration: input.characterPeriodDuration,
+        pregnancyEnabled: input.pregnancyOwner === "character" && input.pregnancyEnabled,
+        pregnancyStartDate: input.pregnancyOwner === "character" ? input.pregnancyStartDate : "",
+    });
+}
+function sanitizeSettings(input, anniversaryLimit = 100) {
     const locationMode = input?.locationMode === "manual" ? "manual" : "auto";
     const reverse = String(input?.reverseGeocodingProvider || "");
     const weather = String(input?.weatherProvider || "");
     return {
+        schemaVersion: 3,
+        characterProfiles: normalizeProfiles(input?.characterProfiles),
+        pendingLegacyCharacter: legacyCharacter(input),
+        userPregnancyStartDate: normalizeFullDate(input?.userPregnancyStartDate ?? (input?.pregnancyOwner !== "character" ? input?.pregnancyStartDate : "")),
+        characterPregnancyStartDate: normalizeFullDate(input?.characterPregnancyStartDate),
         masterEnabled: Boolean(input?.masterEnabled ?? exports.DEFAULT_SETTINGS.masterEnabled),
         persistInjectedContent: Boolean(input?.persistInjectedContent ?? exports.DEFAULT_SETTINGS.persistInjectedContent),
         injectionTimeoutSeconds: clampInteger(input?.injectionTimeoutSeconds, 3, 60, 10),
@@ -135,7 +189,7 @@ function sanitizeSettings(input) {
         countryCode: /^[A-Z]{2}$/.test(String(input?.countryCode || "").toUpperCase()) ? String(input?.countryCode).toUpperCase() : exports.DEFAULT_SETTINGS.countryCode,
         userBirthday: normalizeDateInput(input?.userBirthday),
         characterBirthday: normalizeDateInput(input?.characterBirthday),
-        anniversaries: sanitizeAnniversaries(input?.anniversaries),
+        anniversaries: sanitizeAnniversaries(input?.anniversaries, anniversaryLimit),
         userCycleStartDate: normalizeFullDate(input?.userCycleStartDate),
         userCycleLength: clampInteger(input?.userCycleLength, 15, 60, 28),
         userPeriodDuration: clampInteger(input?.userPeriodDuration, 1, 14, 5),
@@ -167,9 +221,68 @@ function loadSettings() {
     }
 }
 function saveSettings(patch) {
+    const prefs = getPrefs();
+    const raw = String(prefs.getString(SETTINGS_KEY, "") || "");
+    if (raw && Number(JSON.parse(raw).schemaVersion || 0) < 3 && !prefs.getString(SETTINGS_KEY + "_pre_v3", ""))
+        prefs.edit().putString(SETTINGS_KEY + "_pre_v3", raw).apply();
     const next = sanitizeSettings({ ...loadSettings(), ...patch });
     getPrefs().edit().putString(SETTINGS_KEY, JSON.stringify(next)).apply();
     return next;
+}
+function saveCharacterProfile(id, profile) {
+    if (!id || id !== id.trim())
+        throw new Error("无效的角色卡 ID");
+    const profiles = normalizeProfiles(loadSettings().characterProfiles);
+    if (profile === null)
+        delete profiles[id];
+    else
+        profiles[id] = normalizeCharacterProfile(profile);
+    return saveSettings({ characterProfiles: profiles });
+}
+function importLegacyCharacter(id, displayName) {
+    const settings = loadSettings();
+    if (!id || id !== id.trim())
+        throw new Error("请先选择角色卡");
+    if (!settings.pendingLegacyCharacter)
+        throw new Error("没有待导入的旧角色资料");
+    if (Object.prototype.hasOwnProperty.call(settings.characterProfiles, id))
+        throw new Error("目标已有档案，请先备份并清空后再导入");
+    const profiles = normalizeProfiles(settings.characterProfiles);
+    profiles[id] = normalizeCharacterProfile({ ...settings.pendingLegacyCharacter, displayName });
+    return saveSettings({ characterProfiles: profiles, pendingLegacyCharacter: null });
+}
+function movePublicAnniversary(id, index, expected) {
+    if (!id || id !== id.trim())
+        throw new Error("请先选择目标角色卡");
+    const settings = loadSettings();
+    if (!Number.isInteger(index) || index < 0 || JSON.stringify(settings.anniversaries[index]) !== JSON.stringify(expected))
+        throw new Error("公共纪念日已变化，请重新加载后操作");
+    const profiles = normalizeProfiles(settings.characterProfiles);
+    const profile = normalizeCharacterProfile(Object.prototype.hasOwnProperty.call(profiles, id) ? profiles[id] : undefined);
+    if (profile.anniversaries.length >= 100)
+        throw new Error("本角色纪念日已达 100 条上限");
+    profile.anniversaries.push({ ...expected, id: createAnniversaryId(profile.anniversaries) });
+    profiles[id] = profile;
+    return saveSettings({ characterProfiles: profiles, anniversaries: settings.anniversaries.filter((_, i) => i !== index) });
+}
+function resolveCharacterSettings(settingsInput, activePrompt) {
+    const settings = sanitizeSettings(settingsInput);
+    const id = activePrompt?.type === "character_card" ? String(activePrompt.id || "").trim() : "";
+    const profile = id && Object.prototype.hasOwnProperty.call(settings.characterProfiles, id)
+        ? settings.characterProfiles[id] : normalizeCharacterProfile();
+    return {
+        ...settings,
+        masterEnabled: settings.masterEnabled && profile.injectionMode !== "off",
+        characterName: id ? clean(activePrompt?.name, 80) || profile.displayName || "角色" : "角色",
+        characterBirthday: id && profile.birthdayEnabled ? profile.birthday : "",
+        characterCycleStartDate: id && profile.cycleEnabled ? profile.cycleStartDate : "",
+        characterCycleLength: profile.cycleLength, characterPeriodDuration: profile.periodDuration,
+        characterPregnancyStartDate: id && profile.pregnancyEnabled ? profile.pregnancyStartDate : "",
+        userBirthday: profile.showUserBirthday ? settings.userBirthday : "",
+        userCycleStartDate: profile.showUserWellbeing ? settings.userCycleStartDate : "",
+        userPregnancyStartDate: profile.showUserWellbeing ? settings.userPregnancyStartDate : "",
+        anniversaries: [...settings.anniversaries, ...(id && profile.anniversariesEnabled ? profile.anniversaries : [])],
+    };
 }
 function getInjectionEnabled() {
     return loadSettings().masterEnabled;
@@ -604,23 +717,23 @@ function anniversariesBlock(settings, today, userLabel, characterLabel) {
 }
 function wellbeingBlock(settings, today, userLabel, characterLabel) {
     const lines = [];
-    const pregnancy = settings.pregnancyEnabled ? (0, wellbeing_1.calculatePregnancyStatus)(settings.pregnancyStartDate, today) : null;
-    const pregnantOwner = pregnancy ? settings.pregnancyOwner : null;
+    const userPregnancy = settings.pregnancyEnabled ? (0, wellbeing_1.calculatePregnancyStatus)(settings.userPregnancyStartDate, today) : null;
+    const characterPregnancy = settings.pregnancyEnabled ? (0, wellbeing_1.calculatePregnancyStatus)(settings.characterPregnancyStartDate, today) : null;
     if (settings.cycleEnabled) {
         for (const entry of (0, wellbeing_1.collectCycleStatuses)(settings, today, userLabel, characterLabel)) {
-            if (entry.owner === pregnantOwner)
+            if ((entry.owner === "user" && userPregnancy) || (entry.owner === "character" && characterPregnancy))
                 continue;
             lines.push(`- ${entry.label}: ${entry.status.description}；最近一次经期 ${entry.status.recentStartDate} 至 ${entry.status.recentEndDate}；下次预计月经来潮 ${entry.status.nextStartDate}；下次预计月经结束 ${entry.status.nextEndDate}`);
         }
     }
-    if (pregnancy) {
-        const label = settings.pregnancyOwner === "character" ? characterLabel : userLabel;
-        lines.push(`- ${label}: 孕${pregnancy.week}周，第${pregnancy.trimester}孕期；${pregnancy.statusText}；预产期 ${pregnancy.dueDate}`);
+    for (const [label, pregnancy] of [[userLabel, userPregnancy], [characterLabel, characterPregnancy]]) {
+        if (pregnancy)
+            lines.push(`- ${label}: 孕${pregnancy.week}周，第${pregnancy.trimester}孕期；${pregnancy.statusText}；预产期 ${pregnancy.dueDate}`);
     }
     return lines.length ? ["【角色生理状态】", ...lines].join("\n") : "";
 }
 async function buildEnvironmentContent(settingsInput, forceRefresh = false, activeCharacterName = "") {
-    const settings = sanitizeSettings(settingsInput || loadSettings());
+    const settings = sanitizeSettings(settingsInput || loadSettings(), 200);
     const deadlineMs = Date.now() + settings.injectionTimeoutSeconds * 1000;
     const today = currentDateString();
     const userLabel = settings.userName || "用户";
@@ -692,8 +805,11 @@ async function buildEnvironmentContent(settingsInput, forceRefresh = false, acti
         wellbeingBlock(settings, today, userLabel, characterLabel),
     ].filter(content => content.trim()).join("\n\n");
 }
-async function buildEnvironmentPreview(settingsInput, forceRefresh = false) {
-    return buildEnvironmentContent(settingsInput || loadSettings(), forceRefresh);
+async function buildEnvironmentPreview(settingsInput, forceRefresh = false, activePrompt) {
+    const settings = resolveCharacterSettings(settingsInput || loadSettings(), activePrompt);
+    if (!settings.masterEnabled || !matchesBoundCharacterCard(settings, activePrompt))
+        return "";
+    return buildEnvironmentContent(settings, forceRefresh, settings.characterName);
 }
 function buildAttachment(content) {
     const now = Date.now();
@@ -719,9 +835,9 @@ function matchesBoundCharacterCard(settings, activePrompt) {
         return true;
     return Boolean(activePrompt && activePrompt.type === "character_card" && settings.boundCharacterCardIds.includes(String(activePrompt.id || "").trim()));
 }
-async function appendEnvironmentToMessage(messageText, activePrompt) {
+async function appendEnvironmentToMessage(messageText, activePrompt, settingsSnapshot) {
     const input = String(messageText || "");
-    const settings = loadSettings();
+    const settings = resolveCharacterSettings(settingsSnapshot || loadSettings(), activePrompt);
     if (!settings.masterEnabled || !matchesBoundCharacterCard(settings, activePrompt) || !input.trim() || containsEnvironmentAttachment(input))
         return null;
     const activeCharacterName = activePrompt?.type === "character_card" ? clean(activePrompt.name, 80) : "";

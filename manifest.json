@@ -1,15 +1,15 @@
 {
   "schema_version": 1,
   "toolpkg_id": "com.operit.environment_context_injector",
-  "version": "2.1.1",
+  "version": "2.2.1",
   "main": "dist/main.js",
   "display_name": {
     "zh": "环境信息注入",
     "en": "Environment Context Injection"
   },
   "description": {
-    "zh": "在发送消息时注入现实环境、日历、生日与纪念日、经期和孕期信息，支持角色卡绑定与手动名称。",
-    "en": "Inject environment, calendar, anniversary, menstrual cycle, and pregnancy context with character-card binding and manual names."
+    "zh": "按角色卡独立配置生日、纪念日、经期和孕期，注入共享现实环境与可控用户信息。",
+    "en": "Inject shared environment context with per-character birthdays, anniversaries, cycles, pregnancy and user-information visibility."
   },
   "enabled_by_default": false,
   "subpackages": []

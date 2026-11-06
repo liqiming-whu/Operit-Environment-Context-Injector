@@ -18,7 +18,28 @@ export type LocationMode = "manual" | "auto";
 export type ReverseGeocodingProvider = "auto" | "nominatim" | "bigdatacloud" | "photon";
 export type WeatherProvider = "auto" | "open-meteo" | "met-norway" | "wttr.in";
 
+export type CharacterProfile = {
+  displayName: string;
+  injectionMode: "default" | "on" | "off";
+  birthdayEnabled: boolean; birthday: string;
+  cycleEnabled: boolean; cycleStartDate: string; cycleLength: number; periodDuration: number;
+  pregnancyEnabled: boolean; pregnancyStartDate: string;
+  anniversariesEnabled: boolean; anniversaries: AnniversarySetting[];
+  showUserBirthday: boolean; showUserWellbeing: boolean;
+};
+export const DEFAULT_CHARACTER_PROFILE: CharacterProfile = {
+  displayName: "", injectionMode: "default", birthdayEnabled: true, birthday: "",
+  cycleEnabled: false, cycleStartDate: "", cycleLength: 28, periodDuration: 5,
+  pregnancyEnabled: false, pregnancyStartDate: "", anniversariesEnabled: true,
+  anniversaries: [], showUserBirthday: true, showUserWellbeing: true,
+};
 export type EnvironmentInjectionSettings = {
+  schemaVersion: number;
+  characterProfiles: Record<string, CharacterProfile>;
+  pendingLegacyCharacter: CharacterProfile | null;
+  userPregnancyStartDate: string;
+  characterPregnancyStartDate: string;
+
   masterEnabled: boolean;
   persistInjectedContent: boolean;
   injectionTimeoutSeconds: number;
@@ -58,6 +79,8 @@ export type EnvironmentInjectionSettings = {
 };
 
 export const DEFAULT_SETTINGS: EnvironmentInjectionSettings = {
+  schemaVersion: 3, characterProfiles: {}, pendingLegacyCharacter: null,
+  userPregnancyStartDate: "", characterPregnancyStartDate: "",
   masterEnabled: false,
   persistInjectedContent: true,
   injectionTimeoutSeconds: 10,
@@ -155,20 +178,59 @@ export function createAnniversaryId(anniversaries: readonly AnniversarySetting[]
   return id;
 }
 
-function sanitizeAnniversaries(value: unknown): AnniversarySetting[] {
+function sanitizeAnniversaries(value: unknown, limit = 100): AnniversarySetting[] {
   return (Array.isArray(value) ? value : []).map((event: any, index: number) => ({
     id: clean(event?.id || `event-${index}`, 80),
     name: clean(event?.name, 80),
     date: normalizeDateInput(event?.date),
     type: event?.type === "birthday" ? "birthday" as const : "anniversary" as const,
-  })).filter(event => event.name && event.date).slice(0, 100);
+  })).filter(event => event.name && event.date).slice(0, limit);
 }
 
-function sanitizeSettings(input?: Partial<EnvironmentInjectionSettings> | null): EnvironmentInjectionSettings {
+export function normalizeCharacterProfile(value?: Partial<CharacterProfile> | null): CharacterProfile {
+  const p = { ...DEFAULT_CHARACTER_PROFILE, ...value };
+  return {
+    displayName: clean(p.displayName, 80),
+    injectionMode: p.injectionMode === "off" ? "off" : p.injectionMode === "on" ? "on" : "default",
+    birthdayEnabled: Boolean(p.birthdayEnabled), birthday: normalizeDateInput(p.birthday),
+    cycleEnabled: Boolean(p.cycleEnabled), cycleStartDate: normalizeFullDate(p.cycleStartDate),
+    cycleLength: clampInteger(p.cycleLength, 15, 60, 28), periodDuration: clampInteger(p.periodDuration, 1, 14, 5),
+    pregnancyEnabled: Boolean(p.pregnancyEnabled), pregnancyStartDate: normalizeFullDate(p.pregnancyStartDate),
+    anniversariesEnabled: Boolean(p.anniversariesEnabled), anniversaries: sanitizeAnniversaries(p.anniversaries),
+    showUserBirthday: Boolean(p.showUserBirthday), showUserWellbeing: Boolean(p.showUserWellbeing),
+  };
+}
+function normalizeProfiles(input: unknown): Record<string, CharacterProfile> {
+  const result: Record<string, CharacterProfile> = Object.create(null);
+  if (input && typeof input === "object" && !Array.isArray(input)) {
+    for (const [id, profile] of Object.entries(input)) {
+      if (id && id === id.trim() && profile && typeof profile === "object" && !Array.isArray(profile))
+        result[id] = normalizeCharacterProfile(profile);
+    }
+  }
+  return result;
+}
+function legacyCharacter(input?: Partial<EnvironmentInjectionSettings> | null): CharacterProfile | null {
+  if (!input || Number(input.schemaVersion) >= 3) return input?.pendingLegacyCharacter ? normalizeCharacterProfile(input.pendingLegacyCharacter) : null;
+  if (!input.characterBirthday && !input.characterCycleStartDate && !(input.pregnancyOwner === "character" && input.pregnancyStartDate)) return null;
+  return normalizeCharacterProfile({
+    displayName: input.characterName, birthday: input.characterBirthday,
+    cycleEnabled: input.cycleEnabled, cycleStartDate: input.characterCycleStartDate,
+    cycleLength: input.characterCycleLength, periodDuration: input.characterPeriodDuration,
+    pregnancyEnabled: input.pregnancyOwner === "character" && input.pregnancyEnabled,
+    pregnancyStartDate: input.pregnancyOwner === "character" ? input.pregnancyStartDate : "",
+  });
+}
+function sanitizeSettings(input?: Partial<EnvironmentInjectionSettings> | null, anniversaryLimit = 100): EnvironmentInjectionSettings {
   const locationMode: LocationMode = input?.locationMode === "manual" ? "manual" : "auto";
   const reverse = String(input?.reverseGeocodingProvider || "");
   const weather = String(input?.weatherProvider || "");
   return {
+    schemaVersion: 3,
+    characterProfiles: normalizeProfiles(input?.characterProfiles),
+    pendingLegacyCharacter: legacyCharacter(input),
+    userPregnancyStartDate: normalizeFullDate(input?.userPregnancyStartDate ?? (input?.pregnancyOwner !== "character" ? input?.pregnancyStartDate : "")),
+    characterPregnancyStartDate: normalizeFullDate(input?.characterPregnancyStartDate),
     masterEnabled: Boolean(input?.masterEnabled ?? DEFAULT_SETTINGS.masterEnabled),
     persistInjectedContent: Boolean(input?.persistInjectedContent ?? DEFAULT_SETTINGS.persistInjectedContent),
     injectionTimeoutSeconds: clampInteger(input?.injectionTimeoutSeconds, 3, 60, 10),
@@ -191,7 +253,7 @@ function sanitizeSettings(input?: Partial<EnvironmentInjectionSettings> | null):
     countryCode: /^[A-Z]{2}$/.test(String(input?.countryCode || "").toUpperCase()) ? String(input?.countryCode).toUpperCase() : DEFAULT_SETTINGS.countryCode,
     userBirthday: normalizeDateInput(input?.userBirthday),
     characterBirthday: normalizeDateInput(input?.characterBirthday),
-    anniversaries: sanitizeAnniversaries(input?.anniversaries),
+    anniversaries: sanitizeAnniversaries(input?.anniversaries, anniversaryLimit),
     userCycleStartDate: normalizeFullDate(input?.userCycleStartDate),
     userCycleLength: clampInteger(input?.userCycleLength, 15, 60, 28),
     userPeriodDuration: clampInteger(input?.userPeriodDuration, 1, 14, 5),
@@ -224,11 +286,62 @@ export function loadSettings(): EnvironmentInjectionSettings {
 }
 
 export function saveSettings(patch: Partial<EnvironmentInjectionSettings>): EnvironmentInjectionSettings {
+  const prefs = getPrefs();
+  const raw = String(prefs.getString(SETTINGS_KEY, "") || "");
+  if (raw && Number(JSON.parse(raw).schemaVersion || 0) < 3 && !prefs.getString(SETTINGS_KEY + "_pre_v3", ""))
+    prefs.edit().putString(SETTINGS_KEY + "_pre_v3", raw).apply();
   const next = sanitizeSettings({ ...loadSettings(), ...patch });
   getPrefs().edit().putString(SETTINGS_KEY, JSON.stringify(next)).apply();
   return next;
 }
 
+export function saveCharacterProfile(id: string, profile: Partial<CharacterProfile> | null): EnvironmentInjectionSettings {
+  if (!id || id !== id.trim()) throw new Error("无效的角色卡 ID");
+  const profiles = normalizeProfiles(loadSettings().characterProfiles);
+  if (profile === null) delete profiles[id];
+  else profiles[id] = normalizeCharacterProfile(profile);
+  return saveSettings({ characterProfiles: profiles });
+}
+export function importLegacyCharacter(id: string, displayName: string): EnvironmentInjectionSettings {
+  const settings = loadSettings();
+  if (!id || id !== id.trim()) throw new Error("请先选择角色卡");
+  if (!settings.pendingLegacyCharacter) throw new Error("没有待导入的旧角色资料");
+  if (Object.prototype.hasOwnProperty.call(settings.characterProfiles, id)) throw new Error("目标已有档案，请先备份并清空后再导入");
+  const profiles = normalizeProfiles(settings.characterProfiles);
+  profiles[id] = normalizeCharacterProfile({ ...settings.pendingLegacyCharacter, displayName });
+  return saveSettings({ characterProfiles: profiles, pendingLegacyCharacter: null });
+}
+export function movePublicAnniversary(id: string, index: number, expected: AnniversarySetting): EnvironmentInjectionSettings {
+  if (!id || id !== id.trim()) throw new Error("请先选择目标角色卡");
+  const settings = loadSettings();
+  if (!Number.isInteger(index) || index < 0 || JSON.stringify(settings.anniversaries[index]) !== JSON.stringify(expected))
+    throw new Error("公共纪念日已变化，请重新加载后操作");
+  const profiles = normalizeProfiles(settings.characterProfiles);
+  const profile = normalizeCharacterProfile(Object.prototype.hasOwnProperty.call(profiles, id) ? profiles[id] : undefined);
+  if (profile.anniversaries.length >= 100) throw new Error("本角色纪念日已达 100 条上限");
+  profile.anniversaries.push({ ...expected, id: createAnniversaryId(profile.anniversaries) });
+  profiles[id] = profile;
+  return saveSettings({ characterProfiles: profiles, anniversaries: settings.anniversaries.filter((_, i) => i !== index) });
+}
+export function resolveCharacterSettings(settingsInput: EnvironmentInjectionSettings, activePrompt?: ToolPkg.ActivePromptSnapshot | null): EnvironmentInjectionSettings {
+  const settings = sanitizeSettings(settingsInput);
+  const id = activePrompt?.type === "character_card" ? String(activePrompt.id || "").trim() : "";
+  const profile = id && Object.prototype.hasOwnProperty.call(settings.characterProfiles, id)
+    ? settings.characterProfiles[id] : normalizeCharacterProfile();
+  return {
+    ...settings,
+    masterEnabled: settings.masterEnabled && profile.injectionMode !== "off",
+    characterName: id ? clean(activePrompt?.name, 80) || profile.displayName || "角色" : "角色",
+    characterBirthday: id && profile.birthdayEnabled ? profile.birthday : "",
+    characterCycleStartDate: id && profile.cycleEnabled ? profile.cycleStartDate : "",
+    characterCycleLength: profile.cycleLength, characterPeriodDuration: profile.periodDuration,
+    characterPregnancyStartDate: id && profile.pregnancyEnabled ? profile.pregnancyStartDate : "",
+    userBirthday: profile.showUserBirthday ? settings.userBirthday : "",
+    userCycleStartDate: profile.showUserWellbeing ? settings.userCycleStartDate : "",
+    userPregnancyStartDate: profile.showUserWellbeing ? settings.userPregnancyStartDate : "",
+    anniversaries: [...settings.anniversaries, ...(id && profile.anniversariesEnabled ? profile.anniversaries : [])],
+  };
+}
 export function getInjectionEnabled(): boolean {
   return loadSettings().masterEnabled;
 }
@@ -690,19 +803,16 @@ function anniversariesBlock(settings: EnvironmentInjectionSettings, today: strin
 
 function wellbeingBlock(settings: EnvironmentInjectionSettings, today: string, userLabel: string, characterLabel: string): string {
   const lines: string[] = [];
-  const pregnancy = settings.pregnancyEnabled ? calculatePregnancyStatus(settings.pregnancyStartDate, today) : null;
-  const pregnantOwner = pregnancy ? settings.pregnancyOwner : null;
+  const userPregnancy = settings.pregnancyEnabled ? calculatePregnancyStatus(settings.userPregnancyStartDate, today) : null;
+  const characterPregnancy = settings.pregnancyEnabled ? calculatePregnancyStatus(settings.characterPregnancyStartDate, today) : null;
   if (settings.cycleEnabled) {
     for (const entry of collectCycleStatuses(settings, today, userLabel, characterLabel)) {
-      if (entry.owner === pregnantOwner) continue;
-      lines.push(
-        `- ${entry.label}: ${entry.status.description}；最近一次经期 ${entry.status.recentStartDate} 至 ${entry.status.recentEndDate}；下次预计月经来潮 ${entry.status.nextStartDate}；下次预计月经结束 ${entry.status.nextEndDate}`
-      );
+      if ((entry.owner === "user" && userPregnancy) || (entry.owner === "character" && characterPregnancy)) continue;
+      lines.push(`- ${entry.label}: ${entry.status.description}；最近一次经期 ${entry.status.recentStartDate} 至 ${entry.status.recentEndDate}；下次预计月经来潮 ${entry.status.nextStartDate}；下次预计月经结束 ${entry.status.nextEndDate}`);
     }
   }
-  if (pregnancy) {
-    const label = settings.pregnancyOwner === "character" ? characterLabel : userLabel;
-    lines.push(`- ${label}: 孕${pregnancy.week}周，第${pregnancy.trimester}孕期；${pregnancy.statusText}；预产期 ${pregnancy.dueDate}`);
+  for (const [label, pregnancy] of [[userLabel, userPregnancy], [characterLabel, characterPregnancy]] as const) {
+    if (pregnancy) lines.push(`- ${label}: 孕${pregnancy.week}周，第${pregnancy.trimester}孕期；${pregnancy.statusText}；预产期 ${pregnancy.dueDate}`);
   }
   return lines.length ? ["【角色生理状态】", ...lines].join("\n") : "";
 }
@@ -712,7 +822,7 @@ export async function buildEnvironmentContent(
   forceRefresh = false,
   activeCharacterName = ""
 ): Promise<string> {
-  const settings = sanitizeSettings(settingsInput || loadSettings());
+  const settings = sanitizeSettings(settingsInput || loadSettings(), 200);
   const deadlineMs = Date.now() + settings.injectionTimeoutSeconds * 1000;
   const today = currentDateString();
   const userLabel = settings.userName || "用户";
@@ -777,9 +887,12 @@ export async function buildEnvironmentContent(
 
 export async function buildEnvironmentPreview(
   settingsInput?: EnvironmentInjectionSettings,
-  forceRefresh = false
+  forceRefresh = false,
+  activePrompt?: ToolPkg.ActivePromptSnapshot
 ): Promise<string> {
-  return buildEnvironmentContent(settingsInput || loadSettings(), forceRefresh);
+  const settings = resolveCharacterSettings(settingsInput || loadSettings(), activePrompt);
+  if (!settings.masterEnabled || !matchesBoundCharacterCard(settings, activePrompt)) return "";
+  return buildEnvironmentContent(settings, forceRefresh, settings.characterName);
 }
 
 function buildAttachment(content: string): string {
@@ -814,10 +927,11 @@ export function matchesBoundCharacterCard(
 
 export async function appendEnvironmentToMessage(
   messageText: string,
-  activePrompt?: ToolPkg.ActivePromptSnapshot | null
+  activePrompt?: ToolPkg.ActivePromptSnapshot | null,
+  settingsSnapshot?: EnvironmentInjectionSettings
 ): Promise<string | null> {
   const input = String(messageText || "");
-  const settings = loadSettings();
+  const settings = resolveCharacterSettings(settingsSnapshot || loadSettings(), activePrompt);
   if (!settings.masterEnabled || !matchesBoundCharacterCard(settings, activePrompt) || !input.trim() || containsEnvironmentAttachment(input)) return null;
   const activeCharacterName = activePrompt?.type === "character_card" ? clean(activePrompt.name, 80) : "";
   const content = await buildEnvironmentContent(settings, false, activeCharacterName);

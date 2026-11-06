@@ -84,6 +84,7 @@ global.ToolPkg = {
 (async () => {
   const shared = require('../dist/shared.js');
   const main = require('../dist/main.js');
+  const testPreview = (s, force = false) => shared.buildEnvironmentPreview(s, force, { type: 'character_card', id: 'card-a', name: '甲' });
   const settingsKey = 'environment_context_injector_settings';
   for (const enabled of [false, true]) {
     stored.set(settingsKey, JSON.stringify({ injectTime: enabled }));
@@ -97,7 +98,7 @@ global.ToolPkg = {
     const settings = shared.saveSettings({ masterEnabled: true, injectTime, injectDate,
       injectCalendar: false, injectWeather: false, injectLocation: false,
       injectBattery: false, injectDevice: false, anniversariesEnabled: false });
-    const content = await shared.buildEnvironmentPreview(settings);
+    const content = await testPreview(settings);
     assert.equal(content.includes('【当前时间】'), injectTime);
     assert.equal(content.includes('12:00:00'), injectTime);
     assert.equal(content.includes('时区: Asia/Shanghai'), injectTime);
@@ -122,7 +123,7 @@ global.ToolPkg = {
   assert.deepEqual(settings.boundCharacterCardIds, ['card-a', 'card-b']);
   assert.equal(settings.weatherRefreshIntervalMinutes, 30);
   assert.equal(settings.locationRefreshIntervalMinutes, 10);
-  const preview = await shared.buildEnvironmentPreview(settings);
+  const preview = await testPreview(settings);
   assert(preview.includes('设备名称: 启明的手机'));
   assert(!preview.includes('设备名称: V2505A'));
   const headings = ['【当前时间】', '【当前日期】', '【当前天气】', '【当前位置】', '【当前电量】', '【设备信息】'];
@@ -135,11 +136,11 @@ global.ToolPkg = {
   assert.equal(geocodingRequests, 1);
   assert.equal(weatherRequests, 1);
   failGeocoding = true;
-  const cachedPreview = await shared.buildEnvironmentPreview(settings);
+  const cachedPreview = await testPreview(settings);
   assert(cachedPreview.includes('天气: 阴'));
   assert.equal(geocodingRequests, 1);
   assert.equal(weatherRequests, 1);
-  const failedPreview = await shared.buildEnvironmentPreview(settings, true);
+  const failedPreview = await testPreview(settings, true);
   failGeocoding = false;
   assert.equal(geocodingRequests, 2);
   assert.equal(weatherRequests, 1);
@@ -148,25 +149,25 @@ global.ToolPkg = {
   assert(failedPositions.every((position, index) => index === 0 || position > failedPositions[index - 1]));
   assert(failedPreview.slice(failedPositions[2], failedPositions[3]).includes('错误:'));
   assert(failedPreview.slice(failedPositions[3], failedPositions[4]).includes('错误:'));
-  const refreshedPreview = await shared.buildEnvironmentPreview(settings, true);
+  const refreshedPreview = await testPreview(settings, true);
   assert(refreshedPreview.includes('天气: 阴'));
   assert.equal(geocodingRequests, 3);
   assert.equal(weatherRequests, 2);
   failOpenMeteo = true;
-  const autoPreview = await shared.buildEnvironmentPreview({ ...settings, weatherProvider: 'auto' }, true);
+  const autoPreview = await testPreview({ ...settings, weatherProvider: 'auto' }, true);
   failOpenMeteo = false;
   assert(autoPreview.includes('来源: MET Norway'));
   assert(autoPreview.includes('天气容错: open-meteo: HTTP 503; 已使用 MET Norway'));
   assert.deepEqual(weatherProviderRequests.slice(-2), ['open-meteo', 'met-norway']);
   assert.equal(geocodingRequests, 4);
   assert.equal(weatherRequests, 4);
-  const cachedAutoPreview = await shared.buildEnvironmentPreview({ ...settings, weatherProvider: 'auto' });
+  const cachedAutoPreview = await testPreview({ ...settings, weatherProvider: 'auto' });
   assert(cachedAutoPreview.includes('来源: MET Norway'));
   assert.equal(geocodingRequests, 4);
   assert.equal(weatherRequests, 4);
   failOpenMeteo = true;
   failMetNorway = true;
-  const finalFallbackPreview = await shared.buildEnvironmentPreview({ ...settings, weatherProvider: 'auto' }, true);
+  const finalFallbackPreview = await testPreview({ ...settings, weatherProvider: 'auto' }, true);
   failOpenMeteo = false;
   failMetNorway = false;
   assert(finalFallbackPreview.includes('来源: wttr.in'));
@@ -184,19 +185,19 @@ global.ToolPkg = {
     weatherProvider: 'wttr.in',
     injectWeather: true,
   };
-  const firstAutomaticPreview = await shared.buildEnvironmentPreview(automaticSettings);
+  const firstAutomaticPreview = await testPreview(automaticSettings);
   assert(firstAutomaticPreview.includes('地址: 武汉 / 湖北 / 中国'));
   assert(firstAutomaticPreview.includes('来源: wttr.in'));
   assert.equal(locationRequests, 1);
   assert.equal(reverseGeocodingRequests, 1);
   assert.equal(weatherRequests, 8);
-  const cachedAutomaticPreview = await shared.buildEnvironmentPreview(automaticSettings);
+  const cachedAutomaticPreview = await testPreview(automaticSettings);
   assert(cachedAutomaticPreview.includes('地址: 武汉 / 湖北 / 中国'));
   assert.equal(locationRequests, 2);
   assert.equal(reverseGeocodingRequests, 1);
   assert.equal(weatherRequests, 8);
   currentLocation = { latitude: 31.2, longitude: 121.5, accuracy: 20, provider: 'gps' };
-  const movedAutomaticPreview = await shared.buildEnvironmentPreview(automaticSettings);
+  const movedAutomaticPreview = await testPreview(automaticSettings);
   assert(movedAutomaticPreview.includes('地址: 移动后地点 / 湖北 / 中国'));
   assert(!movedAutomaticPreview.includes('武汉 / 湖北 / 中国'));
   assert(movedAutomaticPreview.includes('来源: wttr.in'));
@@ -213,7 +214,7 @@ global.ToolPkg = {
     cycleEnabled: true,
     userCycleStartDate: '2026-08-01', userCycleLength: 28, userPeriodDuration: 5,
     characterCycleStartDate: '2026-08-03', characterCycleLength: 30, characterPeriodDuration: 6,
-    pregnancyEnabled: true, pregnancyOwner: 'character', pregnancyStartDate: '2026-06-01',
+    pregnancyEnabled: true, characterPregnancyStartDate: '2026-06-01',
   };
   const wellbeingPreview = await shared.buildEnvironmentContent(wellbeingSettings, false, '活动角色');
   for (const text of ['【现实环境信息】', '日历来源: chinese-days', '农历:', '【生日和纪念日】', '启明的生日', '活动角色的生日', '相识日', '【角色生理状态】', '启明:', '下次预计月经来潮', '活动角色: 孕']) assert(wellbeingPreview.includes(text), text);
@@ -245,6 +246,7 @@ global.ToolPkg = {
   assert.equal(shared.matchesBoundCharacterCard(settings, { type: 'character_card', id: 'card-a', name: '甲' }), true);
   assert.equal(shared.matchesBoundCharacterCard(settings, { type: 'character_card', id: 'other', name: '其他' }), false);
   assert.equal(await shared.appendEnvironmentToMessage('测试', { type: 'character_card', id: 'other', name: '其他' }), null);
+  shared.saveCharacterProfile('card-a', { birthday: '08-21', displayName: '角色甲' });
   const matched = await shared.appendEnvironmentToMessage('测试', { type: 'character_card', id: 'card-a', name: '甲' });
   assert(matched.includes('Environment:'));
   assert(matched.includes('甲的生日'));
@@ -252,7 +254,7 @@ global.ToolPkg = {
   assert(!matched.includes('{{char}}'));
   shared.saveSettings({ boundCharacterCardIds: [] });
   const nonCharacterPrompt = await shared.appendEnvironmentToMessage('测试', { type: 'system_prompt', id: 'system-a', name: '系统提示名称' });
-  assert(nonCharacterPrompt.includes('角色甲的生日'));
+  assert(!nonCharacterPrompt.includes('角色甲的生日'));
   assert(!nonCharacterPrompt.includes('系统提示名称'));
   shared.saveSettings({ boundCharacterCardIds: settings.boundCharacterCardIds });
   const cards = await shared.listCharacterCards();
@@ -267,7 +269,7 @@ global.ToolPkg = {
   const ctx = { UI, useState: (key, initial) => { if (!states.has(key)) states.set(key, initial); return [states.get(key), value => states.set(key, value)]; } };
   const tree = registrations.ui[0].screen(ctx);
   let text = JSON.stringify(tree);
-  for (const label of ['自定义设备名称', '绑定角色卡', '清除角色卡限制', '用户名称', '角色名称', '国家/地区代码', '用户生日', '角色生日', '自定义纪念日', '添加纪念日', '用户经期', '角色经期', '怀孕时间', '下次预计月经来潮和结束日期', '不使用用户或角色宏占位符', '按 Open-Meteo → MET Norway → wttr.in 顺序容错', 'OpenStreetMap 反向地址服务(支持简体中文，无代理可能失败)', '免密钥反向地址服务（支持繁体中文）', '基于 OpenStreetMap的反向地址服务(不支持中文)']) assert(text.includes(label), label);
+  for (const label of ['自定义设备名称', '绑定角色卡', '清除角色卡限制', '用户名称', '国家/地区代码', '用户生日', '自定义纪念日', '添加纪念日', '用户经期', '怀孕时间', '下次预计月经来潮和结束日期', '按 Open-Meteo → MET Norway → wttr.in 顺序容错', 'OpenStreetMap 反向地址服务(支持简体中文，无代理可能失败)', '免密钥反向地址服务（支持繁体中文）', '基于 OpenStreetMap的反向地址服务(不支持中文)']) assert(text.includes(label), label);
   await tree.props.onLoad();
   const loadedTree = registrations.ui[0].screen(ctx);
   text = JSON.stringify(loadedTree);
@@ -333,7 +335,7 @@ global.ToolPkg = {
   assert(JSON.stringify(render()).includes('例如：小明'));
   assert(!JSON.stringify(render()).includes('例如：启明'));
   const cycleLabel = '任意一次已知经期起始日期（留空不注入）';
-  assert.equal(findNodes(render(), n => n.type === 'TextField' && n.props.label === cycleLabel).length, 2);
+  assert.equal(findNodes(render(), n => n.type === 'TextField' && n.props.label === cycleLabel).length, 1);
 
   // Each saving action, including old settings buttons, has local success and validation feedback.
   for (let i = 0; i < 4; i++) {
@@ -348,21 +350,21 @@ global.ToolPkg = {
   }
   edit('用户生日', 'bad'); await buttons('保存名称、地区和生日')[0].props.onClick();
   assertFeedbackBefore('保存名称、地区和生日');
-  edit('用户生日', '2000-08-19'); edit('角色生日', '08-20');
+  edit('用户生日', '2000-08-19');
   await buttons('保存名称、地区和生日')[0].props.onClick(); assertFeedbackBefore('保存名称、地区和生日');
   assert.equal(shared.loadSettings().userBirthday, '2000-08-19');
-  edit('用户生日', '   '); edit('角色生日', '');
+  edit('用户生日', '   ');
   await buttons('保存名称、地区和生日')[0].props.onClick();
-  assert.equal(shared.loadSettings().userBirthday, ''); assert.equal(shared.loadSettings().characterBirthday, '');
+  assert.equal(shared.loadSettings().userBirthday, '');
 
-  edit(cycleLabel, '2026-08-01', 0); edit(cycleLabel, '2026-08-02', 1); edit('怀孕时间', '2026-06-01');
+  edit(cycleLabel, '2026-08-01', 0); edit('怀孕时间', '2026-06-01');
   await buttons('保存经期和孕期')[0].props.onClick(); assertFeedbackBefore('保存经期和孕期');
   assert.equal(shared.loadSettings().userCycleStartDate, '2026-08-01');
   edit(cycleLabel, 'bad', 0); await buttons('保存经期和孕期')[0].props.onClick();
   assertFeedbackBefore('保存经期和孕期'); assert.equal(shared.loadSettings().userCycleStartDate, '2026-08-01');
-  edit(cycleLabel, '', 0); edit(cycleLabel, '   ', 1); edit('怀孕时间', '');
+  edit(cycleLabel, '', 0); edit('怀孕时间', '');
   await buttons('保存经期和孕期')[0].props.onClick();
-  for (const key of ['userCycleStartDate', 'characterCycleStartDate', 'pregnancyStartDate']) assert.equal(shared.loadSettings()[key], '');
+  for (const key of ['userCycleStartDate', 'userPregnancyStartDate']) assert.equal(shared.loadSettings()[key], '');
 
   // Collision regressions: real UI callbacks, production JSON settings path, mocked host only.
   const settingsBeforeIdTests = shared.loadSettings();
@@ -527,11 +529,12 @@ global.ToolPkg = {
   // With switches still enabled, cleared dates remain empty after reopening and emit no blocks.
   shared.saveSettings({ masterEnabled: true, boundCharacterCardIds: [], anniversariesEnabled: true, cycleEnabled: true, pregnancyEnabled: true,
     injectTime: false, injectDate: false, injectCalendar: false, injectWeather: false, injectLocation: false, injectBattery: false, injectDevice: false });
+  shared.saveCharacterProfile('card-a', null);
   const reopenedStates = new Map();
   const reopenedCtx = { UI, useState: (key, initial) => { if (!reopenedStates.has(key)) reopenedStates.set(key, initial); return [reopenedStates.get(key), value => reopenedStates.set(key, value)]; } };
   await registrations.ui[0].screen(reopenedCtx).props.onLoad();
-  for (const key of ['userBirthday', 'characterBirthday', 'userCycleStartDate', 'characterCycleStartDate', 'pregnancyStartDate']) assert.equal(reopenedStates.get(key), '');
-  assert.equal(await shared.buildEnvironmentPreview(shared.loadSettings()), '');
+  for (const key of ['userBirthday', 'userCycleStartDate', 'pregnancyStartDate']) assert.equal(reopenedStates.get(key), '');
+  assert.equal(await testPreview(shared.loadSettings()), '');
   assert.equal(await shared.appendEnvironmentToMessage('空日期测试', { type: 'character_card', id: 'card-a', name: '甲' }), null);
   console.log('UI_CLEAR_DATES_AND_LOCAL_FEEDBACK_PASS');
 

@@ -71,3 +71,29 @@
 - [x] 烧录前的 v2.1.0 安装包已备份到 `/sdcard/Download/Operit/ToolPkgDev/environment-context-injector-backups/installed-v2.1.0-before-v2.1.1-20261015T165225Z.toolpkg`，原 SHA-256 为 `1dbf37364d3fec098312f2a896676e3eaac13b04f7e1fff808d40d8b8949a421`，保留回滚能力。
 - [ ] 用户重启 Operit 后，验证真实 Compose UI 与两种 Hook；烧录/加载检查及安装包模拟测试已通过，但不等同于真实 QuickJS UI 回归，旧页面实例可能仍有缓存。
 - 旧数据边界：已保存重复 ID 原样保留；新编号避开它们但不会自动拆分，旧记录的删除、改日期、清空及编辑草稿键仍按旧 ID 匹配，可能影响全部同编号记录。历史数据修复必须另行备份和确认；没有证据表明真实用户已经发生误删。
+
+## v2.2.0 分角色档案（2026-11-06）
+- [x] 用户确认实施“全局共享环境 + 分角色资料”；现实环境项目不增加逐角色开关。
+- [x] schemaVersion=3：按稳定角色卡 ID 存储生日、经期、孕期、纪念日、用户生日/生理状态可见性和角色整体启停；普通助手/角色组/未知 ID 不回退旧角色资料。同名和改名保持隔离。
+- [x] 用户与角色孕期独立，各自覆盖对应经期。Hook 使用固定设置快照；正式注入和已保存角色预览使用同一解析器，总开关及绑定限制均生效。
+- [x] 旧 JSON 首次写入前备份到 `_pre_v3` key；旧角色资料待选卡导入，拒绝覆盖已有档案；公共纪念日保留并支持按条移入所选角色。两份各 100 条事件合并后不会丢失角色记录。
+- [x] UI：角色草稿保存/放弃、切换和预览保护、清空二次确认、日期清空、失败保留草稿、缺失角色卡档案保留。全局用户资料单独设置，不再编辑旧全局角色字段。
+- [x] `tsc -p tsconfig.json`、五个 dist JS 与两份测试语法、`tests/test_core.js` 和 `tests/test_roles.js`、8 文件归档结构/逐文件内容/解包后两套回归及 `git diff --check` 通过；无新增运行依赖。日志：`.git/diagnostics/role-profiles-v220/{compile,core,roles}.log`（不入库）。
+- [x] 构建并烧录 `/sdcard/Download/Operit/ToolPkgDev/environment-context-injector-v2.2.0.toolpkg`；`reset_subpackage_states=false`、`enabled=true`、`related_load_errors={}`。安装归档与构建包逐字节一致，SHA-256 `50da7d8a76556227ea8b561a5334a7fce35c2d9503006dc075874bda8245456f`；安装包每个文件与当前权威源码的编译产物一致。
+- [x] 烧录前 v2.1.1 安装归档备份：`/sdcard/Download/Operit/ToolPkgDev/environment-context-injector-backups/installed-before-v2.2.0-20261106T150049Z.toolpkg`，原 SHA-256 `54d782a9ffee175319dc943f2811f112afe4d82d18cdc344b42e22fba1916e05`。
+- [x] 实际设置备份至应用私有目录 `/data/user/0/com.ai.assistance.operit/files/environment-context-backups/before-v2.2.0-1793977147119.json`，已回读与当前设置逐字符一致；未打印/入库真实日期与资料。安装与只读探针没有重置或改写真实设置。
+- [x] 真机 QuickJS 只读探针加载当前 dist：schema=3、未知角色/普通助手隔离、合成 A/B 档案隔离均通过，真实设置保持不变；确认存在待分配旧角色资料，但未替用户选择导入目标。探针：`/sdcard/Download/Operit/ToolPkgDev/environment-context-v220-readonly-probe.js`。此项不是 Compose 页面或真实消息 Hook 验收。
+- [ ] 用户重启 Operit 后验收真实设置页：选目标卡导入旧资料，A/B 编辑保存和预览、清空日期及公共纪念日移入；再验证随消息保存开启/关闭两种真实 Hook。历史已保存附件不会被此升级改写。
+- [ ] 未提交 Git、未推送、未创建标签或 GitHub Release；保留本地变更待用户验收。
+- 回滚：先备份新版当前设置，恢复升级前私有备份/`_pre_v3` JSON 到原 settings key，并恢复旧安装包再重启；仅换旧包不是完整数据回滚。勿在应用运行中直接替换 SharedPreferences XML。
+
+## v2.2.1 角色列表紧凑化与勾选过滤（2026-11-06）
+- 现象与证据：用户截图显示 v2.2.0 把完整 UUID 拼进整行填充按钮，长文本换行导致按钮巨大；档案列表同时枚举全部角色卡，不符合只展示勾选角色的要求。
+- [x] 改为名称单行 + 小型编辑/已选中按钮；UUID 仅用于内部 key 与匹配，同名卡用短序号区分，无名卡不回退显示 ID。
+- [x] 档案列表仅使用绑定区勾选 ID；未勾选的历史档案保留，不删除。空绑定显示引导，实际注入仍保持旧语义“不限制角色”。
+- [x] 取消当前编辑角色的勾选或清空绑定时保护草稿；成功取消后退出该角色编辑。预览期间阻止改绑定，避免旧预览覆盖切换状态。
+- [x] TypeScript、修改后的 JS 语法、原 core 回归、完整 role 回归及新 ROLE_COMPACT_CHECKED_FILTER_PASS 通过；覆盖过滤、隐藏保留、UUID 不出现在可见标签、空选择、同名按 ID 选中、未保存取消保护。8 文件最终归档解包后两套测试通过，git diff --check 通过。
+- [x] v2.2.1 已烧录，enabled=true、related_load_errors={}，未重置子包状态；安装包和构建包逐字节一致，SHA-256 `dbe23c764dc7dbf2b82d45531088cfa8fe12e97d9cf907d83e839cc504b22081`。包：`/sdcard/Download/Operit/ToolPkgDev/environment-context-injector-v2.2.1.toolpkg`。
+- [x] 旧 v2.2.0 安装包保留于 `/sdcard/Download/Operit/ToolPkgDev/environment-context-injector-backups/installed-before-v2.2.1-20261106T151301Z.toolpkg`；本次未迁移/修改真实配置，采集、计算和 Hook 运行模块与 v2.2.0 不变。
+- [x] 2026-11-07 用户确认“可以了”，接受当前 UI 并授权推送 GitHub、发布 v2.2.1 Release；两种真实消息 Hook 的完整专项验收未单独确认，不将 UI 确认扩大为全部实机测试通过。
+- 发布范围：v2.2.0 角色档案能力及 v2.2.1 紧凑勾选列表合并发布，附件使用已烧录并核对一致的 v2.2.1 ToolPkg。发布完成状态以远程 main/tag/Release 及附件核验为准。

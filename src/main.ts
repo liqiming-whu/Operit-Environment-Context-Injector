@@ -49,9 +49,10 @@ async function appendSafely(
         if (cardId) resolvedPrompt = { type: "character_card", id: cardId, name: "" };
       } catch {}
     }
-    if (!matchesBoundCharacterCard(loadSettings(), resolvedPrompt)) return null;
+    const settings = loadSettings();
+    if (!matchesBoundCharacterCard(settings, resolvedPrompt)) return null;
     pushProcessingState(chatId);
-    return await appendEnvironmentToMessage(processedInput, resolvedPrompt);
+    return await appendEnvironmentToMessage(processedInput, resolvedPrompt, settings);
   } catch (error) {
     console.log("environment_context append error", String(error));
     return null;

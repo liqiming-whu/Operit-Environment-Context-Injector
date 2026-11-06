@@ -41,10 +41,11 @@ async function appendSafely(processedInput, chatId, activePrompt) {
             }
             catch { }
         }
-        if (!(0, shared_1.matchesBoundCharacterCard)((0, shared_1.loadSettings)(), resolvedPrompt))
+        const settings = (0, shared_1.loadSettings)();
+        if (!(0, shared_1.matchesBoundCharacterCard)(settings, resolvedPrompt))
             return null;
         pushProcessingState(chatId);
-        return await (0, shared_1.appendEnvironmentToMessage)(processedInput, resolvedPrompt);
+        return await (0, shared_1.appendEnvironmentToMessage)(processedInput, resolvedPrompt, settings);
     }
     catch (error) {
         console.log("environment_context append error", String(error));
