@@ -1,6 +1,7 @@
 "use strict";
 Object.defineProperty(exports, "__esModule", { value: true });
 exports.default = Screen;
+const snapshot_1 = require("../snapshot");
 const shared_1 = require("../shared");
 function state(ctx, key, initial) {
     const pair = ctx.useState(key, initial);
@@ -53,6 +54,7 @@ function card(ctx, children) {
 function Screen(ctx) {
     const initial = shared_1.DEFAULT_SETTINGS;
     const master = state(ctx, "master", initial.masterEnabled);
+    const recall = state(ctx, "relatedMemoryEnabled", initial.relatedMemoryEnabled);
     const persist = state(ctx, "persist", initial.persistInjectedContent);
     const timeout = state(ctx, "timeout", String(initial.injectionTimeoutSeconds));
     const weatherRefreshInterval = state(ctx, "weatherRefreshInterval", String(initial.weatherRefreshIntervalMinutes));
@@ -103,6 +105,7 @@ function Screen(ctx) {
     const sync = (next) => {
         master.set(next.masterEnabled);
         persist.set(next.persistInjectedContent);
+        recall.set(next.relatedMemoryEnabled);
         timeout.set(String(next.injectionTimeoutSeconds));
         weatherRefreshInterval.set(String(next.weatherRefreshIntervalMinutes));
         locationRefreshInterval.set(String(next.locationRefreshIntervalMinutes));
@@ -489,7 +492,9 @@ function Screen(ctx) {
         card(ctx, [
             toggle(ctx, "启用环境信息注入", "与输入框菜单中的总开关联动", master.value, value => patch({ masterEnabled: value })),
             divider(ctx),
-            toggle(ctx, "注入内容随消息保存", "开启：写入消息；关闭：只在发给模型前临时注入", persist.value, value => patch({ persistInjectedContent: value })),
+            toggle(ctx, "注入内容随消息保存", `开启后随消息保存。${snapshot_1.SNAPSHOT_TIME_RULE}减少重复附件，有助于提高提示缓存命中率，不保证每轮命中。关闭后每轮仅临时注入。`, persist.value, value => patch({ persistInjectedContent: value })),
+            divider(ctx),
+            toggle(ctx, "注入相关记忆", "默认关闭。按当前角色卡的记忆空间，只用本条消息正文检索。随消息保存时，同一聊天切换角色仍会重放已保存的记忆；关闭只停止新增。需要严格隔离时请分开聊天。", recall.value, value => patch({ relatedMemoryEnabled: value })),
             divider(ctx),
             ctx.UI.Column({ padding: { horizontal: 14, vertical: 12 }, spacing: 8 }, [
                 ctx.UI.TextField({
@@ -726,7 +731,7 @@ function Screen(ctx) {
     children.push(ctx.UI.Card({ fillMaxWidth: true, containerColor: "secondaryContainer" }, [
         ctx.UI.Text({
             padding: 12,
-            text: `${master.value ? "已启用" : "已关闭"}；${persist.value ? "随消息保存" : "仅临时发给模型"}；角色卡：${boundCharacterCardIds.value.length ? `限定 ${boundCharacterCardIds.value.length} 张` : "不限制"}；名称：${userName.value || "用户"}；角色档案：${Object.keys(roleSettings.value.characterProfiles).length} 个；日历：${injectCalendar.value ? countryCode.value || "CN" : "关闭"}；纪念日：${anniversariesEnabled.value ? `${anniversaries.value.length} 个自定义` : "关闭"}；经期：${cycleEnabled.value ? "开启" : "关闭"}；孕期：${pregnancyEnabled.value ? "开启" : "关闭"}；设备名：${customDeviceName.value.trim() || "系统名称"}；地点：${locationMode.value === "auto" ? "自动定位" : manualAddress.value || "未填写"}；天气：${weather.value}。`,
+            text: `${master.value ? "已启用" : "已关闭"}；${persist.value ? "随消息保存" : "仅临时发给模型"}；相关记忆：${recall.value ? "开启" : "关闭"}；角色卡：${boundCharacterCardIds.value.length ? `限定 ${boundCharacterCardIds.value.length} 张` : "不限制"}；名称：${userName.value || "用户"}；角色档案：${Object.keys(roleSettings.value.characterProfiles).length} 个；日历：${injectCalendar.value ? countryCode.value || "CN" : "关闭"}；纪念日：${anniversariesEnabled.value ? `${anniversaries.value.length} 个自定义` : "关闭"}；经期：${cycleEnabled.value ? "开启" : "关闭"}；孕期：${pregnancyEnabled.value ? "开启" : "关闭"}；设备名：${customDeviceName.value.trim() || "系统名称"}；地点：${locationMode.value === "auto" ? "自动定位" : manualAddress.value || "未填写"}；天气：${weather.value}。`,
             style: "bodySmall",
             color: "onSecondaryContainer",
         }),

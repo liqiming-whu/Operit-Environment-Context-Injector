@@ -2,6 +2,7 @@
 Object.defineProperty(exports, "__esModule", { value: true });
 exports.DEFAULT_SETTINGS = exports.DEFAULT_CHARACTER_PROFILE = void 0;
 exports.getAppContext = getAppContext;
+exports.getPrefs = getPrefs;
 exports.createAnniversaryId = createAnniversaryId;
 exports.normalizeCharacterProfile = normalizeCharacterProfile;
 exports.loadSettings = loadSettings;
@@ -12,12 +13,14 @@ exports.movePublicAnniversary = movePublicAnniversary;
 exports.resolveCharacterSettings = resolveCharacterSettings;
 exports.getInjectionEnabled = getInjectionEnabled;
 exports.setInjectionEnabled = setInjectionEnabled;
+exports.escapeXml = escapeXml;
 exports.containsEnvironmentAttachment = containsEnvironmentAttachment;
 exports.buildEnvironmentContent = buildEnvironmentContent;
 exports.buildEnvironmentPreview = buildEnvironmentPreview;
 exports.listCharacterCards = listCharacterCards;
 exports.matchesBoundCharacterCard = matchesBoundCharacterCard;
 exports.appendEnvironmentToMessage = appendEnvironmentToMessage;
+const snapshot_1 = require("./snapshot");
 const SETTINGS_PREFS_NAME = "toolpkg_environment_context_injector";
 const SETTINGS_KEY = "environment_context_injector_settings";
 const LOCATION_CACHE_KEY = "environment_context_location_cache";
@@ -37,6 +40,7 @@ exports.DEFAULT_SETTINGS = {
     userPregnancyStartDate: "", characterPregnancyStartDate: "",
     masterEnabled: false,
     persistInjectedContent: true,
+    relatedMemoryEnabled: false,
     injectionTimeoutSeconds: 10,
     weatherRefreshIntervalMinutes: 30,
     locationRefreshIntervalMinutes: 10,
@@ -168,6 +172,7 @@ function sanitizeSettings(input, anniversaryLimit = 100) {
         userPregnancyStartDate: normalizeFullDate(input?.userPregnancyStartDate ?? (input?.pregnancyOwner !== "character" ? input?.pregnancyStartDate : "")),
         characterPregnancyStartDate: normalizeFullDate(input?.characterPregnancyStartDate),
         masterEnabled: Boolean(input?.masterEnabled ?? exports.DEFAULT_SETTINGS.masterEnabled),
+        relatedMemoryEnabled: input?.relatedMemoryEnabled === true,
         persistInjectedContent: Boolean(input?.persistInjectedContent ?? exports.DEFAULT_SETTINGS.persistInjectedContent),
         injectionTimeoutSeconds: clampInteger(input?.injectionTimeoutSeconds, 3, 60, 10),
         weatherRefreshIntervalMinutes: clampInteger(input?.weatherRefreshIntervalMinutes, 5, 180, 30),
@@ -682,11 +687,11 @@ function weatherBlock(weather, location) {
         ...(weather.fallback ? [`天气容错: ${weather.fallback}`] : []),
     ].join("\n");
 }
-function currentDateString() {
+function currentDateString(timestampMs) {
     const SimpleDateFormat = Java.type("java.text.SimpleDateFormat");
     const DateClass = Java.type("java.util.Date");
     const LocaleClass = Java.type("java.util.Locale");
-    return String(new SimpleDateFormat("yyyy-MM-dd", LocaleClass.getDefault()).format(new DateClass()));
+    return String(new SimpleDateFormat("yyyy-MM-dd", LocaleClass.getDefault()).format(new DateClass(timestampMs)));
 }
 function calendarBlock(calendar) {
     return [
@@ -732,14 +737,14 @@ function wellbeingBlock(settings, today, userLabel, characterLabel) {
     }
     return lines.length ? ["【角色生理状态】", ...lines].join("\n") : "";
 }
-async function buildEnvironmentContent(settingsInput, forceRefresh = false, activeCharacterName = "") {
+async function buildEnvironmentContent(settingsInput, forceRefresh = false, activeCharacterName = "", sampledAt = Date.now()) {
     const settings = sanitizeSettings(settingsInput || loadSettings(), 200);
     const deadlineMs = Date.now() + settings.injectionTimeoutSeconds * 1000;
-    const today = currentDateString();
+    const today = currentDateString(sampledAt);
     const userLabel = settings.userName || "用户";
     const characterLabel = clean(activeCharacterName, 80) || settings.characterName || "角色";
     // Use one instant for both blocks at midnight.
-    const now = settings.injectTime || settings.injectDate ? new (Java.type("java.util.Date"))() : null;
+    const now = settings.injectTime || settings.injectDate ? new (Java.type("java.util.Date"))(sampledAt) : null;
     const timeContent = settings.injectTime ? buildTimeBlock(now) : "";
     const dateContent = settings.injectDate ? buildDateBlock(now) : "";
     let calendarContent = "";
@@ -809,11 +814,12 @@ async function buildEnvironmentPreview(settingsInput, forceRefresh = false, acti
     const settings = resolveCharacterSettings(settingsInput || loadSettings(), activePrompt);
     if (!settings.masterEnabled || !matchesBoundCharacterCard(settings, activePrompt))
         return "";
-    return buildEnvironmentContent(settings, forceRefresh, settings.characterName);
+    const content = await buildEnvironmentContent(settings, forceRefresh, settings.characterName);
+    return content && settings.persistInjectedContent ? `${snapshot_1.SNAPSHOT_NOTE}\n${content}` : content;
 }
-function buildAttachment(content) {
+function buildAttachment(content, snapshotId) {
     const now = Date.now();
-    const id = `${ATTACHMENT_ID_PREFIX}${now}`;
+    const id = snapshotId || `${ATTACHMENT_ID_PREFIX}${now}`;
     const fileName = `${ATTACHMENT_FILE_PREFIX}${formatTimestamp(now).replace(/[: ]/g, "-")}`;
     return `<attachment id="${escapeXml(id)}" filename="${escapeXml(fileName)}" type="text/plain" size="${content.length}">${escapeXml(content)}</attachment>`;
 }
@@ -835,14 +841,28 @@ function matchesBoundCharacterCard(settings, activePrompt) {
         return true;
     return Boolean(activePrompt && activePrompt.type === "character_card" && settings.boundCharacterCardIds.includes(String(activePrompt.id || "").trim()));
 }
-async function appendEnvironmentToMessage(messageText, activePrompt, settingsSnapshot) {
+async function appendEnvironmentToMessage(messageText, activePrompt, settingsSnapshot, persistentChatId) {
     const input = String(messageText || "");
     const settings = resolveCharacterSettings(settingsSnapshot || loadSettings(), activePrompt);
     if (!settings.masterEnabled || !matchesBoundCharacterCard(settings, activePrompt) || !input.trim() || containsEnvironmentAttachment(input))
         return null;
     const activeCharacterName = activePrompt?.type === "character_card" ? clean(activePrompt.name, 80) : "";
-    const content = await buildEnvironmentContent(settings, false, activeCharacterName);
+    const sampledAt = Date.now();
+    const content = await buildEnvironmentContent(settings, false, activeCharacterName, sampledAt);
     if (!content.trim())
         return null;
-    return `${input.replace(/\s+$/, "")} ${buildAttachment(content)}`.trim();
+    let tag;
+    if (persistentChatId && typeof ToolPkg.registerChatMessageHook === "function") {
+        const scope = JSON.stringify([activePrompt?.type || "", activePrompt?.id || ""]);
+        try {
+            tag = (0, snapshot_1.prepareSnapshot)(getPrefs(), persistentChatId, scope, content, sampledAt, currentDateString(sampledAt), buildAttachment);
+        }
+        catch {
+            tag = buildAttachment(content);
+        } // Missing comparison facilities must not suppress an update.
+    }
+    else {
+        tag = buildAttachment(content);
+    }
+    return tag === null ? null : `${input.replace(/\s+$/, "")} ${tag}`.trim();
 }

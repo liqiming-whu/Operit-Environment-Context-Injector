@@ -1,10 +1,15 @@
+import { acknowledgeMemory, MEMORY_PREFIX, memoryAttachment } from "./related-memory";
+import { acknowledgeSnapshot, SNAPSHOT_PREFIX } from "./snapshot";
 import toolboxUI from "./ui/index.ui.js";
 import {
   appendEnvironmentToMessage,
   getAppContext,
+  getPrefs,
+  type EnvironmentInjectionSettings,
   getInjectionEnabled,
   loadSettings,
   matchesBoundCharacterCard,
+  resolveCharacterSettings,
   setInjectionEnabled,
 } from "./shared";
 
@@ -38,8 +43,10 @@ function activePromptOf(
 
 async function appendSafely(
   processedInput: string,
+  settings: EnvironmentInjectionSettings,
   chatId?: string,
-  activePrompt?: ToolPkg.ActivePromptSnapshot
+  activePrompt?: ToolPkg.ActivePromptSnapshot,
+  queryInput: string = ""
 ): Promise<string | null> {
   try {
     let resolvedPrompt = activePrompt;
@@ -49,10 +56,17 @@ async function appendSafely(
         if (cardId) resolvedPrompt = { type: "character_card", id: cardId, name: "" };
       } catch {}
     }
-    const settings = loadSettings();
-    if (!matchesBoundCharacterCard(settings, resolvedPrompt)) return null;
+    if (!settings.masterEnabled || !matchesBoundCharacterCard(settings, resolvedPrompt)) return null;
     pushProcessingState(chatId);
-    return await appendEnvironmentToMessage(processedInput, resolvedPrompt, settings);
+    const deadline = Date.now() + settings.injectionTimeoutSeconds * 1000;
+    const persist = settings.persistInjectedContent;
+    const env = appendEnvironmentToMessage(processedInput, resolvedPrompt, settings, persist ? chatId : undefined);
+    if (!settings.relatedMemoryEnabled || !chatId || !activePrompt || processedInput.includes(`<attachment id="${MEMORY_PREFIX}`) ||
+        !resolveCharacterSettings(settings, resolvedPrompt).masterEnabled) return await env;
+    // One failed collector cannot discard the other attachment. Memory shares the send budget.
+    const [envMessage, memory] = await Promise.all([env.catch(() => null),
+      memoryAttachment(queryInput, chatId, activePrompt, persist, deadline)]);
+    return memory ? `${(envMessage ?? processedInput).trimEnd()} ${memory}` : envMessage;
   } catch (error) {
     console.log("environment_context append error", String(error));
     return null;
@@ -76,6 +90,9 @@ export function registerToolPkg(): boolean {
     function: onPromptInput,
   });
 
+  if (typeof ToolPkg.registerChatMessageHook === "function") {
+    ToolPkg.registerChatMessageHook({ id: "environment_context_snapshot_receipt", function: onMessagePersisted });
+  }
   ToolPkg.registerPromptFinalizeHook({
     id: "environment_context_injector_prompt_finalize",
     function: onPromptFinalize,
@@ -89,11 +106,24 @@ export function registerToolPkg(): boolean {
   return true;
 }
 
+export function onMessagePersisted(input: ToolPkg.ChatMessageHookEvent): void {
+  const p = input.eventPayload;
+  if (input.eventName !== "message_persisted" || p?.sender !== "user" || !p.chatId ||
+      typeof p.content !== "string" || !Number.isSafeInteger(p.timestamp) || p.timestamp <= 0) return;
+  if (p.content.includes(`<attachment id="${SNAPSHOT_PREFIX}`)) {
+    try { acknowledgeSnapshot(getPrefs(), p.chatId, p.content, p.timestamp); } catch {}
+  }
+  if (p.content.includes(`<attachment id="${MEMORY_PREFIX}`)) {
+    try { acknowledgeMemory(p.chatId, p.content); } catch {}
+  }
+}
 export async function onPromptInput(
   input: ToolPkg.PromptInputHookEvent
 ): Promise<string | null> {
   const stage = String(input.eventPayload.stage ?? input.eventName ?? "");
-  if (stage !== "before_process" || !loadSettings().persistInjectedContent) return null;
+  if (stage !== "before_process") return null;
+  const settings = loadSettings();
+  if (!settings.persistInjectedContent) return null;
 
   const processedInput = String(
     input.eventPayload.processedInput ?? input.eventPayload.rawInput ?? ""
@@ -101,14 +131,16 @@ export async function onPromptInput(
   if (!processedInput.trim()) return null;
 
   const chatId = String(input.eventPayload.chatId ?? getChatId() ?? "").trim();
-  return appendSafely(processedInput, chatId || undefined, activePromptOf(input));
+  return appendSafely(processedInput, settings, chatId || undefined, activePromptOf(input), String(input.eventPayload.rawInput ?? ""));
 }
 
 export async function onPromptFinalize(
   input: ToolPkg.PromptFinalizeHookEvent
 ): Promise<string | null> {
   const stage = String(input.eventPayload.stage ?? input.eventName ?? "");
-  if (stage !== "before_send_to_model" || loadSettings().persistInjectedContent) return null;
+  if (stage !== "before_send_to_model") return null;
+  const settings = loadSettings();
+  if (settings.persistInjectedContent) return null;
 
   const processedInput = String(
     input.eventPayload.processedInput ?? input.eventPayload.rawInput ?? ""
@@ -116,7 +148,7 @@ export async function onPromptFinalize(
   if (!processedInput.trim()) return null;
 
   const chatId = String(input.eventPayload.chatId ?? getChatId() ?? "").trim();
-  return appendSafely(processedInput, chatId || undefined, activePromptOf(input));
+  return appendSafely(processedInput, settings, chatId || undefined, activePromptOf(input), String(input.eventPayload.rawInput ?? ""));
 }
 
 export function onInputMenuToggle(

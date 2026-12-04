@@ -4,9 +4,12 @@ var __importDefault = (this && this.__importDefault) || function (mod) {
 };
 Object.defineProperty(exports, "__esModule", { value: true });
 exports.registerToolPkg = registerToolPkg;
+exports.onMessagePersisted = onMessagePersisted;
 exports.onPromptInput = onPromptInput;
 exports.onPromptFinalize = onPromptFinalize;
 exports.onInputMenuToggle = onInputMenuToggle;
+const related_memory_1 = require("./related-memory");
+const snapshot_1 = require("./snapshot");
 const index_ui_js_1 = __importDefault(require("./ui/index.ui.js"));
 const shared_1 = require("./shared");
 const EnhancedAIService = Java.com.ai.assistance.operit.api.chat.EnhancedAIService;
@@ -30,7 +33,7 @@ function pushProcessingState(chatId) {
 function activePromptOf(input) {
     return input.eventPayload.metadata?.activePrompt;
 }
-async function appendSafely(processedInput, chatId, activePrompt) {
+async function appendSafely(processedInput, settings, chatId, activePrompt, queryInput = "") {
     try {
         let resolvedPrompt = activePrompt;
         if (!resolvedPrompt) {
@@ -41,11 +44,19 @@ async function appendSafely(processedInput, chatId, activePrompt) {
             }
             catch { }
         }
-        const settings = (0, shared_1.loadSettings)();
-        if (!(0, shared_1.matchesBoundCharacterCard)(settings, resolvedPrompt))
+        if (!settings.masterEnabled || !(0, shared_1.matchesBoundCharacterCard)(settings, resolvedPrompt))
             return null;
         pushProcessingState(chatId);
-        return await (0, shared_1.appendEnvironmentToMessage)(processedInput, resolvedPrompt, settings);
+        const deadline = Date.now() + settings.injectionTimeoutSeconds * 1000;
+        const persist = settings.persistInjectedContent;
+        const env = (0, shared_1.appendEnvironmentToMessage)(processedInput, resolvedPrompt, settings, persist ? chatId : undefined);
+        if (!settings.relatedMemoryEnabled || !chatId || !activePrompt || processedInput.includes(`<attachment id="${related_memory_1.MEMORY_PREFIX}`) ||
+            !(0, shared_1.resolveCharacterSettings)(settings, resolvedPrompt).masterEnabled)
+            return await env;
+        // One failed collector cannot discard the other attachment. Memory shares the send budget.
+        const [envMessage, memory] = await Promise.all([env.catch(() => null),
+            (0, related_memory_1.memoryAttachment)(queryInput, chatId, activePrompt, persist, deadline)]);
+        return memory ? `${(envMessage ?? processedInput).trimEnd()} ${memory}` : envMessage;
     }
     catch (error) {
         console.log("environment_context append error", String(error));
@@ -67,6 +78,9 @@ function registerToolPkg() {
         id: "environment_context_injector_prompt_input",
         function: onPromptInput,
     });
+    if (typeof ToolPkg.registerChatMessageHook === "function") {
+        ToolPkg.registerChatMessageHook({ id: "environment_context_snapshot_receipt", function: onMessagePersisted });
+    }
     ToolPkg.registerPromptFinalizeHook({
         id: "environment_context_injector_prompt_finalize",
         function: onPromptFinalize,
@@ -77,25 +91,49 @@ function registerToolPkg() {
     });
     return true;
 }
+function onMessagePersisted(input) {
+    const p = input.eventPayload;
+    if (input.eventName !== "message_persisted" || p?.sender !== "user" || !p.chatId ||
+        typeof p.content !== "string" || !Number.isSafeInteger(p.timestamp) || p.timestamp <= 0)
+        return;
+    if (p.content.includes(`<attachment id="${snapshot_1.SNAPSHOT_PREFIX}`)) {
+        try {
+            (0, snapshot_1.acknowledgeSnapshot)((0, shared_1.getPrefs)(), p.chatId, p.content, p.timestamp);
+        }
+        catch { }
+    }
+    if (p.content.includes(`<attachment id="${related_memory_1.MEMORY_PREFIX}`)) {
+        try {
+            (0, related_memory_1.acknowledgeMemory)(p.chatId, p.content);
+        }
+        catch { }
+    }
+}
 async function onPromptInput(input) {
     const stage = String(input.eventPayload.stage ?? input.eventName ?? "");
-    if (stage !== "before_process" || !(0, shared_1.loadSettings)().persistInjectedContent)
+    if (stage !== "before_process")
+        return null;
+    const settings = (0, shared_1.loadSettings)();
+    if (!settings.persistInjectedContent)
         return null;
     const processedInput = String(input.eventPayload.processedInput ?? input.eventPayload.rawInput ?? "");
     if (!processedInput.trim())
         return null;
     const chatId = String(input.eventPayload.chatId ?? getChatId() ?? "").trim();
-    return appendSafely(processedInput, chatId || undefined, activePromptOf(input));
+    return appendSafely(processedInput, settings, chatId || undefined, activePromptOf(input), String(input.eventPayload.rawInput ?? ""));
 }
 async function onPromptFinalize(input) {
     const stage = String(input.eventPayload.stage ?? input.eventName ?? "");
-    if (stage !== "before_send_to_model" || (0, shared_1.loadSettings)().persistInjectedContent)
+    if (stage !== "before_send_to_model")
+        return null;
+    const settings = (0, shared_1.loadSettings)();
+    if (settings.persistInjectedContent)
         return null;
     const processedInput = String(input.eventPayload.processedInput ?? input.eventPayload.rawInput ?? "");
     if (!processedInput.trim())
         return null;
     const chatId = String(input.eventPayload.chatId ?? getChatId() ?? "").trim();
-    return appendSafely(processedInput, chatId || undefined, activePromptOf(input));
+    return appendSafely(processedInput, settings, chatId || undefined, activePromptOf(input), String(input.eventPayload.rawInput ?? ""));
 }
 function onInputMenuToggle(input) {
     const action = String(input.eventPayload.action ?? "").toLowerCase();

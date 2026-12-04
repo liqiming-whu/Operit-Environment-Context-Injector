@@ -311,6 +311,10 @@ global.ToolPkg = {
     assert(row, label);
     row.children.find(c => c.type === 'Switch').props.onCheckedChange(value);
   };
+  assert(text.includes('15 分钟') && text.includes('提示缓存命中率') && text.includes('不保证每轮命中'));
+  assert(text.includes('关闭只停止新增'));
+  assert.equal(states.get('relatedMemoryEnabled'),false);
+  for (const v of [true,false]) { flip('注入相关记忆',v); assert.equal(shared.loadSettings().relatedMemoryEnabled,v); assert.equal(states.get('relatedMemoryEnabled'),v); }
   for (const time of [false, true]) for (const date of [false, true]) {
     flip('时间', time); flip('日期', date);
     assert.equal(shared.loadSettings().injectTime, time);

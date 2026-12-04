@@ -4,16 +4,26 @@
 
 基于 Operit 官方 message_insert 开发独立环境上下文 ToolPkg，注入现实环境、日历、生日与纪念日、经期和孕期信息，不引入 Operit 不支持的宏占位符。
 
-## 下一阶段：动态环境快照与相关记忆注入
+## v2.3.0：动态环境快照与相关记忆注入
 
-状态：待实现。基线为 v2.2.1（`8e9cb0f`），宿主对照为 Operit 1.12.2（`dbf7191`）。单轮对照中，开启随消息保存后旧附件原样重放，缓存读取约 65.4K（93%）；关闭后临时附件未在下一轮重放，缓存读取约 19.3K（26%）。两组各一轮，作为回归参考。
+状态：用户确认以 beta.2 现有行为晋升正式版。已在真实对话观察到变化触发快照、独立记忆附件、同一输入不重复追加；模型侧缓存表现随请求变化，不承诺命中率。取消/重启恢复与跨角色记忆隔离未做完整实机专项。基线为 v2.2.1（`8e9cb0f`），宿主对照为 Operit 1.12.2（`dbf7191`）。单轮对照中，开启随消息保存后旧附件原样重放，缓存读取约 65.4K（93%）；关闭后临时附件未在下一轮重放，缓存读取约 19.3K（26%）。两组各一轮，作为回归参考。
 
-1. [ ] **先实现动态环境快照。** 保留现有 Prompt Input `before_process` 持久化通路。以完整会话 ID 维护最近已保存快照，比较规范化正文，排除附件 ID、文件名和秒级时间。时间默认按 15 分钟分桶，日期类字段按日处理，电量以最近已保存值为基准设置变化阈值，充电状态变化即时触发。状态变化时在当前消息末尾追加完整快照，并标明取代此前的环境状态。仅在收到对应用户消息的 `message_persisted` 回执后提交比较状态，验证重启后从历史恢复的可行性。
-2. [ ] **移植官方相关记忆检索。** 参考 `/root/operit-latest/examples/message_insert/src/shared.ts` 的 `buildMemoryContent`，复用原生 `query_memory` 与当前角色卡的记忆空间解析。仅用清洗后的当前消息正文检索，限制耗时、条数和输出长度。记忆独立开关，默认关闭。在持久化模式下按完整会话 ID 和角色隔离，以已保存附件为准对稳定结果标识去重。宿主 `snapshot_id` 会在查询时推进，首版采用插件侧已保存结果去重，使取消发送后仍能再次检索。零命中、重复或查询失败时跳过记忆块。环境分桶和记忆检索独立触发，使用独立标记。记录官方实现来源，引用代码前核对 LGPL-3.0 适用义务。
+1. [x] **先实现动态环境快照。** 保留现有 Prompt Input `before_process` 持久化通路。以完整会话 ID 维护最近已保存快照，比较规范化正文，排除附件 ID、文件名和秒级时间。时间默认按 15 分钟分桶，日期类字段按日处理，电量以最近已保存值为基准设置变化阈值，充电状态变化即时触发。状态变化时在当前消息末尾追加完整快照，并标明取代此前的环境状态。仅在收到对应用户消息的 `message_persisted` 回执后提交比较状态，验证重启后从历史恢复的可行性。
+   - 本地实现：`src/snapshot.ts`、两条 Prompt Hook 和用户落盘回执；首次/变化时发送完整快照，临时注入不使用索引。新增 `tests/test_snapshot.js`。分桶固定 15 分钟，电量累计阈值固定 5 个百分点；同一毫秒用每会话候选序号区分。
+   - 历史恢复核对（宿主 `dbf7191`）：`before_process` 不携带实际历史；`Tools.Chat.getMessages(chatId, {order:'desc',limit:N})` 在 `StandardChatManagerTool.kt` 移除工具/状态标签，不主动移除 attachment。适合后续在新测试聊天验证。beta 正常重载用回执确认过的本地摘要；索引缺失就重新发完整快照，不把历史里的任意相似文字当回执。删改历史、摘要裁剪后的对账未实现。
+   - 验证：TypeScript、6 个 dist JS 与 3 个测试的语法、9 文件归档内容比对、解包后三套 Node 回归通过。手机 QuickJS 对归档中快照模块的 6 项合成探针通过，仅用内存替身，不是实际聊天落盘验收。测试构建 SHA-256 `3ea8bfb6eca9b0e4fe92d73b73d2b82c50b4111f7a37988a836d1243b5903ef5`；解包回归日志 `.git/diagnostics/snapshot-beta1/`。构建时未安装；随后按用户要求完成安装，安装归档与该 SHA-256 一致，related_load_errors={}、enabled=false。安装回执时显示未启用；随后按用户要求设置启用，宿主返回 previousEnabled=true、currentEnabled=true（已启用，无需切换）。未重启，真实快照去重与缓存仍待验。旧版 v2.2.1 安装归档已核对并备份至 `/sdcard/Download/Operit/ToolPkgDev/environment-context-injector-backups/installed-before-v2.3.0-beta.1-20261204T173251Z.toolpkg`。
+2. [x] **移植官方相关记忆检索。** 参考 `/root/operit-latest/examples/message_insert/src/shared.ts` 的 `buildMemoryContent`，复用原生 `query_memory` 与当前角色卡的记忆空间解析。仅用清洗后的当前消息正文检索，限制耗时、条数和输出长度。记忆独立开关，默认关闭。在持久化模式下按完整会话 ID 和角色隔离，以已保存附件为准对稳定结果标识去重。宿主 `snapshot_id` 会在查询时推进，首版采用插件侧已保存结果去重，使取消发送后仍能再次检索。零命中、重复或查询失败时跳过记忆块。环境分桶和记忆检索独立触发，使用独立标记。记录官方实现来源，引用代码前核对 LGPL-3.0 适用义务。
+   - beta.2 使用原生工具契约，自行实现正文清洗、独立附件、限时与回执索引。来源：AAswordman/Operit `dbf7191` 的 `examples/message_insert/src/shared.ts::buildMemoryContent`，以及 `MemoryQueryToolExecutor.kt` 的 caller_card_id / 记忆空间规则与 `ToolResultDataClasses.kt::MemoryQueryResultData.MemoryInfo`。核对上游根 `LICENSE` 为 LGPL v3；本阶段未复制/分发官方记忆示例源码或二进制。旧 vendored 日历许可证保留。
+   - `relatedMemoryEnabled` 默认 false（旧配置不迁移）。仅明确角色卡检索，使用原始正文，环境/记忆可分别或同时注入；不复用宿主快照 ID。持久化按完整聊天与角色去重，临时路径不写索引。待用测试角色验真实查询、落盘、重试与隔离；缓存效果单独测。
+   - beta.2 编译、语法、10 项运行文件逐字节归档核对、解包后 core/roles/snapshot/memory 四套测试与 QuickJS 合成探针 6 项通过，未查询真实记忆。构建包 `/sdcard/Download/Operit/ToolPkgDev/environment-context-injector-v2.3.0-beta.2.toolpkg`，SHA-256 `b37ef14e9cf96f62b93cbd0c32efb379cac70c1cc7146eaa4254f1369863e2b1`；已按用户要求从 beta.1 升级，安装归档逐字节一致，enabled=true、imported=true、related_load_errors={}，未重置子包或开启相关记忆。旧包备份 `environment-context-injector-backups/installed-before-v2.3.0-beta.2-20261204T180332Z.toolpkg`。重启后的 UI 与真实记忆 Hook 待验。日志 `.git/diagnostics/related-memory-beta2/`。
 3. [ ] **验证实机链路与缓存。** 覆盖同桶连聊不重复、跨桶或实质变化只追加一份、取消发送后可重试、旧附件原样重放。验证记忆关闭、零命中、重复、超时、取消和角色切换。保留现有关闭保存时的 Finalize 环境注入路径。使用相同模型和配置复测多轮，记录每轮缓存读取、总输入及新增附件数。完成 TypeScript、自动测试、ToolPkg 包结构及真机 Hook 验收。
 4. [ ] **后续验证 UI 折叠。** 探查 ToolPkg 是否能按项目标记折叠环境和记忆附件。渲染层只处理展示，比较折叠前后的模型请求历史是否一致。此项独立验收。
 
 同一聊天切换角色后，新的检索按当前角色隔离，历史里已经保存的记忆仍会重放。启用时提示该行为，需要严格隔离时使用独立聊天。关闭记忆开关只停止新增附件。
+
+## v2.3.0 正式构建
+
+运行包 10 个条目。重新编译的 7 个 JS 与已验收 beta.2 逐字节相同；解包比较仅 `manifest.json` 的版本字段不同。解包后 core / roles / snapshot / memory 回归全部通过，SHA-256 `e0f18e555071b8d021279e5acb3e69a21d5ca711d2567b5b383f584696b79a2a`。实机验证使用等价的 beta.2，未据此宣称所有模型有固定缓存命中率。
 
 ## 成功标准
 
