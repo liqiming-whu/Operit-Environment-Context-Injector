@@ -18,8 +18,9 @@
     "esModuleInterop": true,
     "skipLibCheck": true,
     "forceConsistentCasingInFileNames": true,
-    "typeRoots": ["./types"]
+    "noEmitOnError": true,
+    "rootDir": "./src"
   },
-  "include": ["./src/**/*.ts", "./types/**/*.d.ts"],
+  "include": ["./src/**/*.ts", "../types/v201/*.d.ts"],
   "exclude": ["dist", "node_modules"]
 }

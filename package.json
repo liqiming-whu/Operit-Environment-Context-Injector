@@ -1,0 +1,11 @@
+{
+  "name": "operit-environment-context-injector",
+  "version": "3.0.0",
+  "private": true,
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "test": "node tests/test_core.js && node tests/test_roles.js && node tests/test_snapshot.js && node tests/test_operit2.js",
+    "pack:toolpkg": "npm run build && npm test && python3 pack.py"
+  },
+  "devDependencies": { "typescript": "5.8.3" }
+}

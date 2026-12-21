@@ -1,14 +1,11 @@
 import { SNAPSHOT_TIME_RULE } from "../snapshot";
-import type { ComposeDslContext, ComposeNode } from "../../types/compose-dsl";
+import type { ComposeDslContext, ComposeNode } from "../../../types/v201/compose-dsl";
 import {
-  buildEnvironmentPreview,
-  normalizeCharacterProfile, saveCharacterProfile, importLegacyCharacter, movePublicAnniversary,
+  type ActivePrompt,
+  normalizeCharacterProfile,
   type CharacterProfile,
   createAnniversaryId,
   DEFAULT_SETTINGS,
-  loadSettings,
-  listCharacterCards,
-  saveSettings,
   type CharacterCardOption,
   type EnvironmentInjectionSettings,
   type LocationMode,
@@ -16,6 +13,28 @@ import {
   type WeatherProvider,
 } from "../shared";
 import type { AnniversarySetting } from "../wellbeing";
+
+// withContext serializes the runner; refer only to registered names and envs,
+// not CommonJS import aliases or values captured from the Compose closure.
+declare const loadSettings: typeof import("../shared").loadSettings;
+declare const saveSettings: typeof import("../shared").saveSettings;
+declare const saveCharacterProfile: typeof import("../shared").saveCharacterProfile;
+declare const importLegacyCharacter: typeof import("../shared").importLegacyCharacter;
+declare const movePublicAnniversary: typeof import("../shared").movePublicAnniversary;
+declare const listCharacterCards: typeof import("../host").listCharacterCards;
+declare function previewRole(force: boolean, role: ActivePrompt | null): Promise<{ content: string }>;
+
+const read = () => withContext("main", {}, () => loadSettings());
+const write = (changes: Partial<EnvironmentInjectionSettings>) =>
+  withContext("main", { changes }, () => saveSettings(changes));
+const writeProfile = (id: string, profile: CharacterProfile | null) =>
+  withContext("main", { id, profile }, () => saveCharacterProfile(id, profile));
+const importProfile = (id: string, name: string) =>
+  withContext("main", { id, name }, () => importLegacyCharacter(id, name));
+const moveEvent = (id: string, index: number, event: AnniversarySetting) =>
+  withContext("main", { id, index, event }, () => movePublicAnniversary(id, index, event));
+const previewInMain = (force: boolean, role: ActivePrompt | null) =>
+  withContext("main", { force, role }, () => previewRole(force, role));
 
 function state<T>(ctx: ComposeDslContext, key: string, initial: T) {
   const pair = ctx.useState<T>(key, initial);
@@ -95,7 +114,6 @@ function card(ctx: ComposeDslContext, children: ComposeNode[]): ComposeNode {
 export default function Screen(ctx: ComposeDslContext): ComposeNode {
   const initial = DEFAULT_SETTINGS;
   const master = state(ctx, "master", initial.masterEnabled);
-  const recall = state(ctx, "relatedMemoryEnabled", initial.relatedMemoryEnabled);
   const persist = state(ctx, "persist", initial.persistInjectedContent);
   const timeout = state(ctx, "timeout", String(initial.injectionTimeoutSeconds));
   const weatherRefreshInterval = state(ctx, "weatherRefreshInterval", String(initial.weatherRefreshIntervalMinutes));
@@ -147,7 +165,6 @@ export default function Screen(ctx: ComposeDslContext): ComposeNode {
   const sync = (next: EnvironmentInjectionSettings): void => {
     master.set(next.masterEnabled);
     persist.set(next.persistInjectedContent);
-    recall.set(next.relatedMemoryEnabled);
     timeout.set(String(next.injectionTimeoutSeconds));
     weatherRefreshInterval.set(String(next.weatherRefreshIntervalMinutes));
     locationRefreshInterval.set(String(next.locationRefreshIntervalMinutes));
@@ -178,9 +195,9 @@ export default function Screen(ctx: ComposeDslContext): ComposeNode {
     weather.set(next.weatherProvider);
   };
 
-  const patch = (value: Partial<EnvironmentInjectionSettings>, target = "general", success = ""): boolean => {
+  const patch = async (value: Partial<EnvironmentInjectionSettings>, target = "general", success = ""): Promise<boolean> => {
     try {
-      sync(saveSettings(value));
+      sync(await write(value));
       notify(target, success);
       return true;
     } catch (error) {
@@ -189,7 +206,7 @@ export default function Screen(ctx: ComposeDslContext): ComposeNode {
     }
   };
 
-  const saveTimeout = (): boolean => {
+  const saveTimeout = async (): Promise<boolean> => {
     const seconds = Number(timeout.value.trim());
     if (!Number.isFinite(seconds) || seconds < 3 || seconds > 60) {
       notify("timeout", "注入超时必须是 3 至 60 秒之间的整数。");
@@ -198,7 +215,7 @@ export default function Screen(ctx: ComposeDslContext): ComposeNode {
     return patch({ injectionTimeoutSeconds: Math.round(seconds) }, "timeout", "设置已保存。");
   };
 
-  const saveRefreshIntervals = (): boolean => {
+  const saveRefreshIntervals = async (): Promise<boolean> => {
     const weatherMinutes = Number(weatherRefreshInterval.value.trim());
     const locationMinutes = Number(locationRefreshInterval.value.trim());
     if (!Number.isFinite(weatherMinutes) || weatherMinutes < 5 || weatherMinutes > 180) {
@@ -215,11 +232,11 @@ export default function Screen(ctx: ComposeDslContext): ComposeNode {
     }, "refresh", "设置已保存。");
   };
 
-  const saveDeviceName = (): void => {
-    patch({ customDeviceName: customDeviceName.value }, "device", "设置已保存。");
+  const saveDeviceName = async (): Promise<void> => {
+    await patch({ customDeviceName: customDeviceName.value }, "device", "设置已保存。");
   };
 
-  const saveManualAddress = (): boolean => {
+  const saveManualAddress = async (): Promise<boolean> => {
     if (!manualAddress.value.trim()) {
       notify("address", "手动地址不能为空。");
       return false;
@@ -227,23 +244,23 @@ export default function Screen(ctx: ComposeDslContext): ComposeNode {
     return patch({ manualAddress: manualAddress.value }, "address", "设置已保存。");
   };
 
-  const updateBindings = (next: string[]): void => {
+  const updateBindings = async (next: string[]): Promise<void> => {
     if (running.value) { notify("general", "预览正在运行，请完成后再更改绑定。"); return; }
     const leaving = !!selectedRole.value && !next.includes(selectedRole.value);
     if (leaving && (roleDirty.value || roleEventName.value || roleEventDate.value)) {
       notify("general", "当前角色有未保存修改，请先保存或放弃，再取消勾选。"); return;
     }
-    if (patch({ boundCharacterCardIds: next }) && leaving) loadRole("", loadSettings());
+    if (await patch({ boundCharacterCardIds: next }) && leaving) loadRole("", await read());
   };
-  const toggleBoundCharacterCard = (cardId: string): void => {
-    updateBindings(boundCharacterCardIds.value.includes(cardId)
+  const toggleBoundCharacterCard = async (cardId: string): Promise<void> => {
+    await updateBindings(boundCharacterCardIds.value.includes(cardId)
       ? boundCharacterCardIds.value.filter(id => id !== cardId)
       : [...boundCharacterCardIds.value, cardId]);
   };
   const validOptionalDate = (value: string): boolean => !value.trim() || /^(?:\d{4}-)?\d{2}-\d{2}$/.test(value.trim());
   const validOptionalFullDate = (value: string): boolean => !value.trim() || /^\d{4}-\d{2}-\d{2}$/.test(value.trim());
 
-  const saveIdentityAndDates = (): boolean => {
+  const saveIdentityAndDates = async (): Promise<boolean> => {
     if (!validOptionalDate(userBirthday.value)) {
       notify("identity", "生日必须使用 MM-DD 或 YYYY-MM-DD 格式，或留空。");
       return false;
@@ -259,7 +276,7 @@ export default function Screen(ctx: ComposeDslContext): ComposeNode {
     }, "identity", "名称、地区和生日设置已保存。");
   };
 
-  const saveWellbeing = (): boolean => {
+  const saveWellbeing = async (): Promise<boolean> => {
     if (![userCycleStartDate.value, pregnancyStartDate.value].every(validOptionalFullDate)) {
       notify("wellbeing", "经期起始日期和怀孕时间必须使用 YYYY-MM-DD 格式，或留空。");
       return false;
@@ -281,7 +298,7 @@ export default function Screen(ctx: ComposeDslContext): ComposeNode {
     }, "wellbeing", "生理状态设置已保存。");
   };
 
-  const addAnniversary = (): void => {
+  const addAnniversary = async (): Promise<void> => {
     const name = anniversaryName.value.trim();
     const date = anniversaryDate.value.trim();
     if (!name || !/^(?:\d{4}-)?\d{2}-\d{2}$/.test(date)) {
@@ -289,23 +306,23 @@ export default function Screen(ctx: ComposeDslContext): ComposeNode {
       return;
     }
     const next = [...anniversaries.value, { id: createAnniversaryId(anniversaries.value), name, date, type: "anniversary" as const }];
-    if (!patch({ anniversaries: next }, "anniversary", "纪念日已添加。")) return;
+    if (!await patch({ anniversaries: next }, "anniversary", "纪念日已添加。")) return;
     anniversaryName.set("");
     anniversaryDate.set("");
   };
 
-  const saveAnniversaryDate = (event: AnniversarySetting): void => {
+  const saveAnniversaryDate = async (event: AnniversarySetting): Promise<void> => {
     const date = (anniversaryDates.value[event.id] ?? event.date).trim();
     const target = `anniversary-${event.id}`;
     if (!validOptionalDate(date)) {
       notify(target, "纪念日日期必须使用 MM-DD 或 YYYY-MM-DD 格式，或留空。");
       return;
     }
-    patch({ anniversaries: anniversaries.value.map(item => item.id === event.id ? { ...item, date } : item) },
+    await patch({ anniversaries: anniversaries.value.map(item => item.id === event.id ? { ...item, date } : item) },
       date ? target : "anniversary", date ? "纪念日已保存。" : "纪念日日期已清空，不再注入。");
   };
 
-  const applyPendingTextSettings = (): boolean => {
+  const applyPendingTextSettings = async (): Promise<boolean> => {
     const seconds = Number(timeout.value.trim());
     if (!Number.isFinite(seconds) || seconds < 3 || seconds > 60) {
       notify("timeout", "注入超时必须是 3 至 60 秒之间的整数。");
@@ -337,7 +354,7 @@ export default function Screen(ctx: ComposeDslContext): ComposeNode {
       }
     }
     try {
-      sync(saveSettings({
+      sync(await write({
         injectionTimeoutSeconds: Math.round(seconds),
         customDeviceName: customDeviceName.value,
         manualAddress: manualAddress.value,
@@ -359,12 +376,12 @@ export default function Screen(ctx: ComposeDslContext): ComposeNode {
   const runPreview = async (manualTest: boolean): Promise<void> => {
     if (running.value) return;
     if (roleDirty.value || roleEventName.value || roleEventDate.value) { notify("roles", "请先保存或放弃角色修改，再预览。"); return; }
-    if (!applyPendingTextSettings()) return;
+    if (!await applyPendingTextSettings()) return;
     running.set(true);
     notify("preview", manualTest ? "正在手动测试环境采集…" : "正在生成预览…");
     const started = Date.now();
     try {
-      const content = await buildEnvironmentPreview(loadSettings(), manualTest, selectedRole.value ? { type: "character_card", id: selectedRole.value, name: roleName(selectedRole.value) } : undefined);
+      const { content } = await previewInMain(manualTest, selectedRole.value ? { type: "character_card", id: selectedRole.value, name: roleName(selectedRole.value) } : null);
       preview.set(content || "当前角色被关闭/不在绑定范围，或没有有效注入内容。");
       const elapsed = ((Date.now() - started) / 1000).toFixed(1);
       const partial = content.includes("错误:");
@@ -396,14 +413,14 @@ export default function Screen(ctx: ComposeDslContext): ComposeNode {
     roleDirty.set(false); confirmClear.set(false); roleEventName.set(""); roleEventDate.set("");
     preview.set("角色已切换，请重新生成预览。");
   };
-  const chooseRole = (id: string): void => {
+  const chooseRole = async (id: string): Promise<void> => {
     if (running.value) return;
     if (roleDirty.value || roleEventName.value || roleEventDate.value) {
       notify("roles", "有未保存的角色资料，请先保存或放弃修改，再切换角色。"); return;
     }
-    loadRole(id, loadSettings()); notify("roles", "");
+    loadRole(id, await read()); notify("roles", "");
   };
-  const saveRole = (): void => {
+  const saveRole = async (): Promise<void> => {
     const p = roleDraft.value;
     if (!selectedRole.value) return;
     if (!validOptionalDate(p.birthday) || ![p.cycleStartDate, p.pregnancyStartDate].every(validOptionalFullDate)
@@ -414,7 +431,7 @@ export default function Screen(ctx: ComposeDslContext): ComposeNode {
     }
     if (roleEventName.value || roleEventDate.value) { notify("roles", "请先添加或清空待添加的角色纪念日。"); return; }
     try {
-      const settings = saveCharacterProfile(selectedRole.value, { ...p, displayName: roleName(selectedRole.value) });
+      const settings = await writeProfile(selectedRole.value, { ...p, displayName: roleName(selectedRole.value) });
       loadRole(selectedRole.value, settings); notify("roles", "本角色档案已保存。");
     } catch (e) { notify("roles", `保存失败: ${String(e)}`); }
   };
@@ -445,7 +462,7 @@ export default function Screen(ctx: ComposeDslContext): ComposeNode {
       ])) : [ctx.UI.Text({ text: "尚未勾选角色，请在上方“绑定角色卡”中选择要配置的角色。未勾选档案仅隐藏，不会删除；绑定为空仍保持原有“不限制注入”的规则。", padding: 14, style: "bodySmall" })]),
     ...(roleSettings.value.pendingLegacyCharacter ? [ctx.UI.Text({ text: "发现待分配的旧角色资料。升级后不再向所有角色注入；请选择目标后导入。公共纪念日保持原样。", padding: 14 }),
       ctx.UI.Button({ text: "将旧角色资料导入所选角色", enabled: !!selectedRole.value && !roleDirty.value && !roleEventName.value && !roleEventDate.value && !running.value,
-        onClick: () => { try { loadRole(selectedRole.value, importLegacyCharacter(selectedRole.value, roleName(selectedRole.value))); notify("roles", "旧资料已导入；其他角色不受影响。"); } catch(e) { notify("roles", String(e)); } } })] : []),
+        onClick: async () => { try { loadRole(selectedRole.value, await importProfile(selectedRole.value, roleName(selectedRole.value))); notify("roles", "旧资料已导入；其他角色不受影响。"); } catch(e) { notify("roles", String(e)); } } })] : []),
     ...(selectedRole.value ? [
       ctx.UI.Text({ text: `当前编辑：${roleDisplayName(selectedRole.value)}；${roleDirty.value ? "有未保存修改" : "已保存/默认档案"}`, padding: 14 }),
       radio(ctx, "跟随默认", "通过全局开关和角色绑定判断是否注入", "default", roleDraft.value.injectionMode, v => editRole({ injectionMode: v })),
@@ -471,10 +488,10 @@ export default function Screen(ctx: ComposeDslContext): ComposeNode {
         roleEventName.set(""); roleEventDate.set("");
       } }),
       ctx.UI.Button({ text: "保存本角色档案", enabled: !running.value, onClick: saveRole }),
-      ctx.UI.Button({ text: "放弃角色修改", enabled: !running.value, onClick: () => { loadRole(selectedRole.value, loadSettings()); notify("roles", "已放弃未保存修改。"); } }),
+      ctx.UI.Button({ text: "放弃角色修改", enabled: !running.value, onClick: async () => { loadRole(selectedRole.value, await read()); notify("roles", "已放弃未保存修改。"); } }),
       ctx.UI.Button({ text: confirmClear.value ? "确认清空本角色档案" : "清空本角色档案", enabled: !running.value,
-        onClick: () => { if (!confirmClear.value) { confirmClear.set(true); return; }
-          try { loadRole(selectedRole.value, saveCharacterProfile(selectedRole.value, null)); notify("roles", "本角色档案已清空，恢复默认；公共设置不变。"); } catch(e) { notify("roles", `清空失败: ${String(e)}`); } } }),
+        onClick: async () => { if (!confirmClear.value) { confirmClear.set(true); return; }
+          try { loadRole(selectedRole.value, await writeProfile(selectedRole.value, null)); notify("roles", "本角色档案已清空，恢复默认；公共设置不变。"); } catch(e) { notify("roles", `清空失败: ${String(e)}`); } } }),
     ] : []),
   ])];
   const children: ComposeNode[] = [
@@ -492,11 +509,9 @@ export default function Screen(ctx: ComposeDslContext): ComposeNode {
     title(ctx, "settings", "注入规则"),
     ...feedback("general"),
     card(ctx, [
-      toggle(ctx, "启用环境信息注入", "与输入框菜单中的总开关联动", master.value, value => patch({ masterEnabled: value })),
+      toggle(ctx, "启用环境信息注入", "与输入框菜单联动。请勿与官方额外信息注入重复开启相同项目。", master.value, value => patch({ masterEnabled: value })),
       divider(ctx),
       toggle(ctx, "注入内容随消息保存", `开启后随消息保存。${SNAPSHOT_TIME_RULE}减少重复附件，有助于提高提示缓存命中率，不保证每轮命中。关闭后每轮仅临时注入。`, persist.value, value => patch({ persistInjectedContent: value })),
-      divider(ctx),
-      toggle(ctx, "注入相关记忆", "默认关闭。按当前角色卡的记忆空间，只用本条消息正文检索。随消息保存时，同一聊天切换角色仍会重放已保存的记忆；关闭只停止新增。需要严格隔离时请分开聊天。", recall.value, value => patch({ relatedMemoryEnabled: value })),
       divider(ctx),
       ctx.UI.Column({ padding: { horizontal: 14, vertical: 12 }, spacing: 8 }, [
         ctx.UI.TextField({
@@ -507,7 +522,7 @@ export default function Screen(ctx: ComposeDslContext): ComposeNode {
         }),
         ctx.UI.Text({ text: "允许 3–60 秒，默认 10 秒。", style: "bodySmall", color: "onSurfaceVariant" }),
         ...feedback("timeout"),
-        ctx.UI.Button({ text: "保存设置", fillMaxWidth: true, onClick: () => { saveTimeout(); } }),
+        ctx.UI.Button({ text: "保存设置", fillMaxWidth: true, onClick: async () => { await saveTimeout(); } }),
       ]),
     ]),
 
@@ -517,13 +532,13 @@ export default function Screen(ctx: ComposeDslContext): ComposeNode {
       divider(ctx),
       toggle(ctx, "日期", "本地日期和星期", injectDate.value, value => patch({ injectDate: value })),
       divider(ctx),
-      toggle(ctx, "天气", "当前天气、温度、湿度和风速", injectWeather.value, value => patch({ injectWeather: value })),
+      toggle(ctx, "天气", "天气与地址服务会接收坐标或手动地址，附件不含坐标。", injectWeather.value, value => patch({ injectWeather: value })),
       divider(ctx),
       toggle(ctx, "地点", "地址、精度和数据来源", injectLocation.value, value => patch({ injectLocation: value })),
       divider(ctx),
       toggle(ctx, "电量", "电池百分比与充电状态", injectBattery.value, value => patch({ injectBattery: value })),
       divider(ctx),
-      toggle(ctx, "设备信息", "设备名称、型号和 Android 版本", injectDevice.value, value => patch({ injectDevice: value })),
+      toggle(ctx, "设备信息", "设备名称、型号及可用的系统版本", injectDevice.value, value => patch({ injectDevice: value })),
       divider(ctx),
       toggle(ctx, "日历", "星期、工作日/节假日、农历和下个节假日", injectCalendar.value, value => patch({ injectCalendar: value })),
       divider(ctx),
@@ -544,7 +559,7 @@ export default function Screen(ctx: ComposeDslContext): ComposeNode {
           onValueChange: customDeviceName.set,
           singleLine: true,
         }),
-        ctx.UI.Text({ text: "非空时优先使用自定义名称；留空时读取系统设备名称。", style: "bodySmall", color: "onSurfaceVariant" }),
+        ctx.UI.Text({ text: "留空时使用宿主提供的设备名称，缺失时使用厂商和型号。", style: "bodySmall", color: "onSurfaceVariant" }),
         ...feedback("device"),
         ctx.UI.Button({ text: "保存设置", fillMaxWidth: true, onClick: saveDeviceName }),
       ]),
@@ -555,7 +570,7 @@ export default function Screen(ctx: ComposeDslContext): ComposeNode {
       ctx.UI.Column({ padding: { horizontal: 14, vertical: 12 }, spacing: 8 }, [
         ctx.UI.Text({
           text: boundCharacterCardIds.value.length === 0
-            ? "当前不限制角色卡，所有对话都可注入。"
+            ? "当前不限制角色卡。群聊不注入个人生日或生理状态。"
             : `已选择 ${boundCharacterCardIds.value.length} 张角色卡，仅这些角色卡可注入。`,
           style: "bodySmall",
           color: boundCharacterCardIds.value.length === 0 ? "onSurfaceVariant" : "primary",
@@ -591,7 +606,7 @@ export default function Screen(ctx: ComposeDslContext): ComposeNode {
         ctx.UI.Text({ text: "CN 使用内置 chinese-days；其他两字母代码使用 Nager.Date 公共 API。", style: "bodySmall", color: "onSurfaceVariant" }),
         ctx.UI.TextField({ label: "用户生日", placeholder: "MM-DD 或 YYYY-MM-DD；留空不注入", value: userBirthday.value, onValueChange: userBirthday.set, singleLine: true }),
         ...feedback("identity"),
-        ctx.UI.Button({ text: "保存名称、地区和生日", fillMaxWidth: true, onClick: () => { saveIdentityAndDates(); } }),
+        ctx.UI.Button({ text: "保存名称、地区和生日", fillMaxWidth: true, onClick: async () => { await saveIdentityAndDates(); } }),
       ]),
     ]),
 
@@ -615,19 +630,19 @@ export default function Screen(ctx: ComposeDslContext): ComposeNode {
               ...feedback(`anniversary-${event.id}`),
               ctx.UI.Button({ text: "保存纪念日日期", fillMaxWidth: true, onClick: () => saveAnniversaryDate(event) }),
               ctx.UI.Button({ text: "移入所选角色", enabled: !!selectedRole.value && !roleDirty.value && !running.value,
-                onClick: () => {
+                onClick: async () => {
                   if (roleDirty.value || roleEventName.value || roleEventDate.value || (anniversaryDates.value[event.id] ?? event.date) !== event.date) {
                     notify("anniversary", "请先保存或放弃角色草稿和公共日期修改。"); return;
                   }
                   try {
-                    const next = movePublicAnniversary(selectedRole.value, eventIndex, event);
+                    const next = await moveEvent(selectedRole.value, eventIndex, event);
                     sync(next); loadRole(selectedRole.value, next); anniversaryDates.set({});
                     notify("anniversary", "已移入所选角色，不再作为公共纪念日注入。");
                   } catch(e) { notify("anniversary", `移动失败: ${String(e)}`); }
                 } }),
               ctx.UI.Button({
                 text: "删除",
-                onClick: () => { patch({ anniversaries: anniversaries.value.filter(item => item.id !== event.id) }, "anniversary", "纪念日已删除，不再注入。"); },
+                onClick: async () => { await patch({ anniversaries: anniversaries.value.filter(item => item.id !== event.id) }, "anniversary", "纪念日已删除，不再注入。"); },
               }),
             ]))
           : [ctx.UI.Text({ text: "尚未添加自定义纪念日。", style: "bodySmall", color: "onSurfaceVariant" })]),
@@ -648,7 +663,7 @@ export default function Screen(ctx: ComposeDslContext): ComposeNode {
         ctx.UI.TextField({ label: "怀孕时间", placeholder: "YYYY-MM-DD；留空不注入", value: pregnancyStartDate.value, onValueChange: pregnancyStartDate.set, singleLine: true }),
         ctx.UI.Text({ text: "孕期有效时，对应对象不会重复注入经期状态。", style: "bodySmall", color: "onSurfaceVariant" }),
         ...feedback("wellbeing"),
-        ctx.UI.Button({ text: "保存经期和孕期", fillMaxWidth: true, onClick: () => { saveWellbeing(); } }),
+        ctx.UI.Button({ text: "保存经期和孕期", fillMaxWidth: true, onClick: async () => { await saveWellbeing(); } }),
       ]),
     ]),
 
@@ -671,7 +686,7 @@ export default function Screen(ctx: ComposeDslContext): ComposeNode {
           singleLine: true,
         }),
         ...feedback("address"),
-        ctx.UI.Button({ text: "保存设置", fillMaxWidth: true, onClick: () => { saveManualAddress(); } }),
+        ctx.UI.Button({ text: "保存设置", fillMaxWidth: true, onClick: async () => { await saveManualAddress(); } }),
       ]),
     ]));
   } else {
@@ -720,7 +735,7 @@ export default function Screen(ctx: ComposeDslContext): ComposeNode {
       }),
       ctx.UI.Text({ text: "默认 10 分钟；自动模式按当前坐标复用地址解析，移动后自动切换；手动测试会强制刷新。", style: "bodySmall", color: "onSurfaceVariant" }),
       ...feedback("refresh"),
-      ctx.UI.Button({ text: "保存设置", fillMaxWidth: true, onClick: () => { saveRefreshIntervals(); } }),
+      ctx.UI.Button({ text: "保存设置", fillMaxWidth: true, onClick: async () => { await saveRefreshIntervals(); } }),
     ]),
   ]));
 
@@ -742,7 +757,7 @@ export default function Screen(ctx: ComposeDslContext): ComposeNode {
   children.push(ctx.UI.Card({ fillMaxWidth: true, containerColor: "secondaryContainer" }, [
     ctx.UI.Text({
       padding: 12,
-      text: `${master.value ? "已启用" : "已关闭"}；${persist.value ? "随消息保存" : "仅临时发给模型"}；相关记忆：${recall.value ? "开启" : "关闭"}；角色卡：${boundCharacterCardIds.value.length ? `限定 ${boundCharacterCardIds.value.length} 张` : "不限制"}；名称：${userName.value || "用户"}；角色档案：${Object.keys(roleSettings.value.characterProfiles).length} 个；日历：${injectCalendar.value ? countryCode.value || "CN" : "关闭"}；纪念日：${anniversariesEnabled.value ? `${anniversaries.value.length} 个自定义` : "关闭"}；经期：${cycleEnabled.value ? "开启" : "关闭"}；孕期：${pregnancyEnabled.value ? "开启" : "关闭"}；设备名：${customDeviceName.value.trim() || "系统名称"}；地点：${locationMode.value === "auto" ? "自动定位" : manualAddress.value || "未填写"}；天气：${weather.value}。`,
+      text: `${master.value ? "已启用" : "已关闭"}；${persist.value ? "随消息保存" : "仅临时发给模型"}；角色卡：${boundCharacterCardIds.value.length ? `限定 ${boundCharacterCardIds.value.length} 张` : "不限制"}；名称：${userName.value || "用户"}；角色档案：${Object.keys(roleSettings.value.characterProfiles).length} 个；日历：${injectCalendar.value ? countryCode.value || "CN" : "关闭"}；纪念日：${anniversariesEnabled.value ? `${anniversaries.value.length} 个自定义` : "关闭"}；经期：${cycleEnabled.value ? "开启" : "关闭"}；孕期：${pregnancyEnabled.value ? "开启" : "关闭"}；设备名：${customDeviceName.value.trim() || "系统名称"}；地点：${locationMode.value === "auto" ? "自动定位" : manualAddress.value || "未填写"}；天气：${weather.value}。`,
       style: "bodySmall",
       color: "onSecondaryContainer",
     }),
@@ -756,11 +771,15 @@ export default function Screen(ctx: ComposeDslContext): ComposeNode {
       onLoad: async () => {
         if (!initialized.value) {
           initialized.set(true);
-          const loaded = loadSettings();
+          let loaded: EnvironmentInjectionSettings;
+          try { loaded = await read(); }
+          catch { initialized.set(false); notify("general", "设置读取失败，请重新打开设置页。"); return; }
           sync(loaded); roleSettings.set(loaded);
           characterCardsLoading.set(true);
           try {
-            availableCharacterCards.set(await listCharacterCards());
+            availableCharacterCards.set(await withContext("main", {}, () => listCharacterCards()));
+          } catch {
+            notify("general", "无法读取角色卡列表，请检查角色卡插件是否已启用。");
           } finally {
             characterCardsLoading.set(false);
           }

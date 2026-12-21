@@ -1,77 +1,22 @@
-import { acknowledgeMemory, MEMORY_PREFIX, memoryAttachment } from "./related-memory";
-import { acknowledgeSnapshot, SNAPSHOT_PREFIX } from "./snapshot";
+import { acknowledgeSnapshot, SNAPSHOT_PREFIX, SnapshotTrace } from "./snapshot";
 import toolboxUI from "./ui/index.ui.js";
-import {
-  appendEnvironmentToMessage,
-  getAppContext,
-  getPrefs,
-  type EnvironmentInjectionSettings,
-  getInjectionEnabled,
-  loadSettings,
-  matchesBoundCharacterCard,
-  resolveCharacterSettings,
-  setInjectionEnabled,
-} from "./shared";
+import { appendEnvironmentToMessage, containsEnvironmentAttachment, loadSettings, saveSettings,
+  toggleInjection, saveCharacterProfile, importLegacyCharacter, movePublicAnniversary, buildEnvironmentPreview,
+  type ActivePrompt } from "./shared";
+import { readChatRole, listCharacterCards, within } from "./host";
 
-const EnhancedAIService = Java.com.ai.assistance.operit.api.chat.EnhancedAIService;
-const InputProcessingStateBase = "com.ai.assistance.operit.data.model.InputProcessingState$";
-declare function getCallerCardId(): string | undefined;
+const SETTINGS_ROUTE = "toolpkg:com.operit.environment_context_injector:ui:environment_context_injector_sidebar";
+const SETTINGS_TITLE = {
+  zh: "环境信息注入",
+  en: "Environment Context Injection",
+};
 
-function pushProcessingState(chatId?: string): void {
-  try {
-    const context = getAppContext();
-    if (!context) return;
-    const resolvedChatId = String(chatId ?? getChatId() ?? "").trim();
-    const service = resolvedChatId
-      ? EnhancedAIService.getChatInstance(context, resolvedChatId)
-      : EnhancedAIService.getInstance(context);
-    const state = Java.newInstance(
-      InputProcessingStateBase + "Processing",
-      "正在注入环境信息"
-    );
-    service.setInputProcessingState(state);
-  } catch (error) {
-    console.log("environment_context pushProcessingState error", String(error));
-  }
+// Compose runs separately. Only JSON results, never configuration proxies, cross the bridge.
+export async function previewRole(force: boolean, role: ActivePrompt | null) {
+  return { content: await buildEnvironmentPreview(await loadSettings(), force, role ?? undefined) };
 }
-
-function activePromptOf(
-  input: ToolPkg.PromptInputHookEvent | ToolPkg.PromptFinalizeHookEvent
-): ToolPkg.ActivePromptSnapshot | undefined {
-  return input.eventPayload.metadata?.activePrompt;
-}
-
-async function appendSafely(
-  processedInput: string,
-  settings: EnvironmentInjectionSettings,
-  chatId?: string,
-  activePrompt?: ToolPkg.ActivePromptSnapshot,
-  queryInput: string = ""
-): Promise<string | null> {
-  try {
-    let resolvedPrompt = activePrompt;
-    if (!resolvedPrompt) {
-      try {
-        const cardId = typeof getCallerCardId === "function" ? String(getCallerCardId() || "").trim() : "";
-        if (cardId) resolvedPrompt = { type: "character_card", id: cardId, name: "" };
-      } catch {}
-    }
-    if (!settings.masterEnabled || !matchesBoundCharacterCard(settings, resolvedPrompt)) return null;
-    pushProcessingState(chatId);
-    const deadline = Date.now() + settings.injectionTimeoutSeconds * 1000;
-    const persist = settings.persistInjectedContent;
-    const env = appendEnvironmentToMessage(processedInput, resolvedPrompt, settings, persist ? chatId : undefined);
-    if (!settings.relatedMemoryEnabled || !chatId || !activePrompt || processedInput.includes(`<attachment id="${MEMORY_PREFIX}`) ||
-        !resolveCharacterSettings(settings, resolvedPrompt).masterEnabled) return await env;
-    // One failed collector cannot discard the other attachment. Memory shares the send budget.
-    const [envMessage, memory] = await Promise.all([env.catch(() => null),
-      memoryAttachment(queryInput, chatId, activePrompt, persist, deadline)]);
-    return memory ? `${(envMessage ?? processedInput).trimEnd()} ${memory}` : envMessage;
-  } catch (error) {
-    console.log("environment_context append error", String(error));
-    return null;
-  }
-}
+RuntimeContext.register({ loadSettings, saveSettings, saveCharacterProfile, importLegacyCharacter,
+  movePublicAnniversary, listCharacterCards, previewRole });
 
 export function registerToolPkg(): boolean {
   ToolPkg.registerToolboxUiModule({
@@ -79,10 +24,24 @@ export function registerToolPkg(): boolean {
     runtime: "compose_dsl",
     screen: toolboxUI,
     params: {},
-    title: {
-      zh: "环境信息注入",
-      en: "Environment Context Injection",
-    },
+    title: SETTINGS_TITLE,
+  });
+
+  ToolPkg.registerUiRoute({
+    id: "environment_context_injector_settings_route",
+    route: SETTINGS_ROUTE,
+    runtime: "compose_dsl",
+    screen: toolboxUI,
+    params: {},
+    title: SETTINGS_TITLE,
+  });
+
+  ToolPkg.registerNavigationEntry({
+    id: "environment_context_injector_sidebar",
+    route: SETTINGS_ROUTE,
+    surface: "main_sidebar_plugins",
+    icon: "public",
+    title: SETTINGS_TITLE,
   });
 
   ToolPkg.registerPromptInputHook({
@@ -90,9 +49,7 @@ export function registerToolPkg(): boolean {
     function: onPromptInput,
   });
 
-  if (typeof ToolPkg.registerChatMessageHook === "function") {
-    ToolPkg.registerChatMessageHook({ id: "environment_context_snapshot_receipt", function: onMessagePersisted });
-  }
+  ToolPkg.registerChatMessageHook({ id: "environment_context_snapshot_receipt", function: onMessagePersisted });
   ToolPkg.registerPromptFinalizeHook({
     id: "environment_context_injector_prompt_finalize",
     function: onPromptFinalize,
@@ -106,65 +63,59 @@ export function registerToolPkg(): boolean {
   return true;
 }
 
-export function onMessagePersisted(input: ToolPkg.ChatMessageHookEvent): void {
+export async function onMessagePersisted(input: ToolPkg.ChatMessageHookEvent): Promise<void> {
   const p = input.eventPayload;
   if (input.eventName !== "message_persisted" || p?.sender !== "user" || !p.chatId ||
-      typeof p.content !== "string" || !Number.isSafeInteger(p.timestamp) || p.timestamp <= 0) return;
-  if (p.content.includes(`<attachment id="${SNAPSHOT_PREFIX}`)) {
-    try { acknowledgeSnapshot(getPrefs(), p.chatId, p.content, p.timestamp); } catch {}
+      typeof p.timestamp !== "number" || !Number.isSafeInteger(p.timestamp) || p.timestamp <= 0 ||
+      typeof p.content !== "string" || !p.content.includes(`<attachment id="${SNAPSHOT_PREFIX}`)) return;
+  const trace = new SnapshotTrace();
+  try {
+    const confirmed = await within(acknowledgeSnapshot(p.chatId, p.content, p.timestamp, trace), Date.now() + 2000);
+    console.verbose?.(3, confirmed ? "environment: snapshot confirmed" : `environment: receipt ignored stage=${trace.stage}`);
+  } catch (error) {
+    console.warn(`environment: snapshot receipt unavailable; ${trace.failure(error)}`);
   }
-  if (p.content.includes(`<attachment id="${MEMORY_PREFIX}`)) {
-    try { acknowledgeMemory(p.chatId, p.content); } catch {}
+}
+
+async function inject(input: ToolPkg.PromptInputHookEvent | ToolPkg.PromptFinalizeHookEvent, persist: boolean) {
+  const p = input.eventPayload;
+  if ((p.stage ?? input.eventName) !== (persist ? "before_process" : "before_send_to_model")) return null;
+  const text = String(p.processedInput ?? p.rawInput ?? "");
+  if (!text.trim() || containsEnvironmentAttachment(text)) return null;
+  const start = Date.now();
+  try {
+    const settings = await within(loadSettings(), start + 2000);
+    if (!settings.masterEnabled || settings.persistInjectedContent !== persist) return null;
+    const deadline = start + settings.injectionTimeoutSeconds * 1000;
+    const ctx = p.metadata?.executionContext;
+    if (p.chatId && ctx?.chatId && p.chatId !== ctx.chatId) return null;
+    const chatId = (ctx?.chatId || p.chatId || "").trim();
+    // Never infer identity from the foreground chat, a name or the last selection.
+    const role: ActivePrompt | undefined = chatId
+      ? await within(readChatRole(chatId, ctx?.participantId), Math.min(deadline, Date.now() + 2000))
+      : { type: "unknown", id: "", name: "" };
+    if (!chatId && (settings.boundCharacterCardIds.length || Object.keys(settings.characterProfiles).length)) return null;
+    return await within(appendEnvironmentToMessage(text, role, settings, persist ? chatId : undefined, deadline), deadline);
+  } catch {
+    // Do not expose dependency errors, coordinates or personal settings in logs.
+    console.warn("environment: skipping injection (context unavailable or timeout)");
+    return null;
   }
 }
-export async function onPromptInput(
-  input: ToolPkg.PromptInputHookEvent
-): Promise<string | null> {
-  const stage = String(input.eventPayload.stage ?? input.eventName ?? "");
-  if (stage !== "before_process") return null;
-  const settings = loadSettings();
-  if (!settings.persistInjectedContent) return null;
 
-  const processedInput = String(
-    input.eventPayload.processedInput ?? input.eventPayload.rawInput ?? ""
-  );
-  if (!processedInput.trim()) return null;
+export function onPromptInput(input: ToolPkg.PromptInputHookEvent) { return inject(input, true); }
+export function onPromptFinalize(input: ToolPkg.PromptFinalizeHookEvent) { return inject(input, false); }
 
-  const chatId = String(input.eventPayload.chatId ?? getChatId() ?? "").trim();
-  return appendSafely(processedInput, settings, chatId || undefined, activePromptOf(input), String(input.eventPayload.rawInput ?? ""));
-}
-
-export async function onPromptFinalize(
-  input: ToolPkg.PromptFinalizeHookEvent
-): Promise<string | null> {
-  const stage = String(input.eventPayload.stage ?? input.eventName ?? "");
-  if (stage !== "before_send_to_model") return null;
-  const settings = loadSettings();
-  if (settings.persistInjectedContent) return null;
-
-  const processedInput = String(
-    input.eventPayload.processedInput ?? input.eventPayload.rawInput ?? ""
-  );
-  if (!processedInput.trim()) return null;
-
-  const chatId = String(input.eventPayload.chatId ?? getChatId() ?? "").trim();
-  return appendSafely(processedInput, settings, chatId || undefined, activePromptOf(input), String(input.eventPayload.rawInput ?? ""));
-}
-
-export function onInputMenuToggle(
-  input: ToolPkg.InputMenuToggleHookEvent
-): ToolPkg.InputMenuToggleDefinitionResult[] {
+export async function onInputMenuToggle(input: ToolPkg.InputMenuToggleHookEvent): Promise<ToolPkg.InputMenuToggleDefinitionResult[]> {
   const action = String(input.eventPayload.action ?? "").toLowerCase();
   if (action === "toggle") {
-    setInjectionEnabled(!getInjectionEnabled());
+    await toggleInjection();
     return [];
   }
   if (action !== "create") return [];
-
   return [{
-    id: "environment_context_injection",
-    title: "环境信息注入",
+    id: "environment_context_injection", icon: "public", title: "环境信息注入",
     description: "注入现实环境、日历、纪念日和角色生理状态",
-    isChecked: getInjectionEnabled(),
+    isChecked: (await loadSettings()).masterEnabled,
   }];
 }

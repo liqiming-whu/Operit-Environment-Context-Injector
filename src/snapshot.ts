@@ -1,3 +1,5 @@
+import { serialQueue } from "./host";
+
 // Only small comparison records cross QuickJS invocations. Never cache chat text,
 // the generated environment body, or an unconfirmed value as the baseline.
 export const SNAPSHOT_PREFIX = 'environment_context_bundle_snapshot1_';
@@ -7,22 +9,134 @@ export const SNAPSHOT_TIME_RULE = `启用时间项后，每 ${WINDOW_MINUTES} �
 export const SNAPSHOT_NOTE = '【环境快照】以下为当前完整状态，取代此前的环境快照。' + SNAPSHOT_TIME_RULE;
 const BATTERY_STEP = 5;
 const MAX_PENDING = 8;
-const hash = (text: string): string => CryptoJS.MD5(text).toString(); // comparison, not authentication
+
+// Per invocation, including while an outer Hook timer is waiting. Never log an
+// exception's message, stack, arbitrary name, config value, chat ID or digest.
+export class SnapshotTrace {
+  stage = "start";
+  private side: "prepare" | "receipt" = "prepare";
+  private entered = false;
+  private completed?: Decision;
+
+  beginTransaction(side: "prepare" | "receipt") {
+    this.side = side;
+    this.entered = false;
+    this.completed = undefined;
+    this.stage = "tx.call";
+    console.verbose?.(3, `environment: snapshot tx ${side} call`);
+  }
+  enterTransaction() {
+    this.entered = true;
+    this.stage = "queue.wait";
+    console.verbose?.(3, `environment: snapshot tx ${this.side} enter`);
+  }
+  completeTransaction(decision: Decision) {
+    this.completed = decision;
+  }
+  // A status alone is insufficient: match it to this invocation's completed
+  // action. Keep the original reason on normal ignored receipts.
+  verifyReturn(value: unknown) {
+    if (!this.entered) this.stage = "tx.not-entered";
+    else if (this.completed === undefined) this.stage = "tx.incomplete";
+    else if (value !== this.completed) this.stage = "tx.mismatch";
+    else {
+      console.verbose?.(3, `environment: snapshot tx ${this.side} return ok`);
+      return;
+    }
+    console.verbose?.(3, `environment: snapshot tx ${this.side} return invalid`);
+    throw new Error("snapshot transaction result unavailable");
+  }
+  failure(error: unknown): string {
+    const kind = error instanceof TypeError ? "TypeError" : error instanceof ReferenceError ? "ReferenceError" :
+      error instanceof RangeError ? "RangeError" : error instanceof SyntaxError ? "SyntaxError" :
+      error instanceof Error ? "Error" : "other";
+    return `stage=${this.stage} kind=${kind}`;
+  }
+}
+
+function hash(text: string, part: "state" | "tag" | "receipt", trace: SnapshotTrace): string {
+  trace.stage = part + ".md5";
+  const word = CryptoJS.MD5(text); // comparison, not authentication
+  trace.stage = part + ".string";
+  const digest = word.toString().toLowerCase();
+  trace.stage = part + ".format";
+  if (!/^[a-f0-9]{32}$/.test(digest)) throw new Error("invalid comparison digest");
+  return digest;
+}
 
 type State = { signature: string; battery: number | null };
 type Candidate = State & { id: string; tagHash: string; sequence: number };
 type Confirmed = Candidate & { messageAt: number };
-type Prefs = { getString(k: string, fallback: string): any; edit(): any };
+type Entry = { chat: string; confirmed?: Confirmed; pending: Candidate[] };
+type Decision = "pending" | "unchanged" | "confirmed" | "ignored";
+// beta.3 diagnostic: exercise the former dispatch path once with no data or
+// I/O. Never wait on the probe to send a message or commit a receipt.
+const probeQueue = serialQueue();
+let probed = false;
+async function probeDispatch() {
+  let entered = false;
+  try {
+    const value = await probeQueue(async () => { entered = true; return "ok"; });
+    if (!entered) console.warn("environment: snapshot dispatch probe not-entered");
+    else if (value !== "ok") console.warn("environment: snapshot dispatch probe lost-result");
+    else console.verbose?.(3, "environment: snapshot dispatch probe ok");
+  } catch { console.warn("environment: snapshot dispatch probe rejected"); }
+}
 
-function read(p: Prefs, key: string): any {
-  try { return JSON.parse(String(p.getString(key, 'null'))); } catch { return null; }
-}
-function write(p: Prefs, key: string, value: unknown): void {
-  p.edit().putString(key, JSON.stringify(value)).apply();
-}
-function keys(chat: string) {
-  return { pending: 'snapshot1.pending.' + chat, confirmed: 'snapshot1.confirmed.' + chat };
-}
+// Only overlapping transactions need to wait. Do not keep a settled promise
+// across Hook calls or rely on a .then(job) callback to deliver a decision.
+let tail: Promise<void> | undefined;
+
+// Keep a bounded list, not dynamic property names derived from chat IDs. Commit a
+// receipt and consume its pending token in a single top-level config assignment.
+const transactEnvironmentSnapshot = async (chat: string, trace: SnapshotTrace,
+  action: (entry: Entry) => Decision): Promise<Decision> => {
+  trace.enterTransaction();
+  const previous = tail;
+  let release!: () => void;
+  const current = new Promise<void>(resolve => { release = resolve; });
+  tail = current;
+  try {
+    if (previous) await previous;
+    trace.stage = "config.open";
+    const config = await PluginConfig.use("snapshots", { entries: [] as Entry[] });
+    trace.stage = "config.read";
+    const raw = config.entries;
+    const all = Array.isArray(raw) ? raw : [];
+    const old = all.find(e => e?.chat === chat);
+    const entry: Entry = { chat,
+      pending: Array.isArray(old?.pending) ? old.pending.slice(-MAX_PENDING).filter(validCandidate) : [] };
+    if (validConfirmed(old?.confirmed)) entry.confirmed = old.confirmed;
+    trace.stage = "compare";
+    const result = action(entry);
+    if (result === "pending" || result === "confirmed") {
+      trace.stage = "config.assign";
+      config.entries = [entry, ...all.filter(e => e && e.chat !== chat).slice(0, 127)];
+      trace.stage = "config.flush";
+      try { await PluginConfig.flush(config); }
+      catch (error) {
+        trace.stage = "config.restore";
+        config.entries = all;
+        trace.stage = "config.flush";
+        throw error;
+      }
+      // Check proxy visibility only. This is not a separate read from disk.
+      trace.stage = "config.verify";
+      const first = config.entries?.[0];
+      if (first?.chat !== chat || (result === "confirmed"
+        ? first.confirmed?.id !== entry.confirmed?.id
+        : first.pending?.[entry.pending.length - 1]?.id !== entry.pending[entry.pending.length - 1].id)) {
+        throw new Error("snapshot assignment not visible");
+      }
+    }
+    if (result !== "ignored") trace.stage = "result";
+    trace.completeTransaction(result);
+    return result;
+  } finally {
+    if (tail === current) tail = undefined;
+    release();
+  }
+};
 function validState(v: any): v is State {
   return !!v && /^[a-f0-9]{32}$/.test(v.signature) && (v.battery === null ||
     (Number.isInteger(v.battery) && v.battery >= 0 && v.battery <= 100));
@@ -35,11 +149,7 @@ function validCandidate(v: any): v is Candidate {
 function validConfirmed(v: any): v is Confirmed {
   return !!v && Number.isSafeInteger(v.messageAt) && v.messageAt > 0 && validCandidate(v);
 }
-function candidates(p: Prefs, key: string): Candidate[] {
-  const v = read(p, key);
-  return Array.isArray(v) ? v.slice(-MAX_PENDING).filter(validCandidate) : [];
-}
-function describe(content: string, scope: string, at: number, day: string): State {
+function describe(content: string, scope: string, at: number, day: string, trace: SnapshotTrace): State {
   let battery: number | null = null;
   // Only normalize the two known formatted fields; retain zone, charge status,
   // error lines, and every other emitted section verbatim.
@@ -51,44 +161,60 @@ function describe(content: string, scope: string, at: number, day: string): Stat
       return lead + header + '#%';
     });
   const daySensitive = /(?:^|\n)(?:【当前日期】|日历: |日历错误: |【生日和纪念日】|【角色生理状态】)/.test(body);
-  return { signature: hash(JSON.stringify([scope, daySensitive ? day : '', body])), battery };
+  return { signature: hash(JSON.stringify([scope, daySensitive ? day : '', body]), 'state', trace), battery };
 }
 function same(a: State, b: State): boolean {
   return a.signature === b.signature && (a.battery === b.battery ||
     (a.battery !== null && b.battery !== null && Math.abs(a.battery - b.battery) < BATTERY_STEP));
 }
 
-export function prepareSnapshot(p: Prefs, chat: string, scope: string, content: string,
-  at: number, day: string, build: (body: string, id: string) => string): string | null {
-  const k = keys(chat);
-  const state = describe(content, scope, at, day);
-  const confirmed = read(p, k.confirmed);
-  if (validConfirmed(confirmed) && same(state, confirmed)) return null;
-  const id = SNAPSHOT_PREFIX + String(Java.type('java.util.UUID').randomUUID());
-  const tag = build(SNAPSHOT_NOTE + '\n' + content, id);
-  const pending = candidates(p, k.pending);
-  const sequence = 1 + Math.max(validConfirmed(confirmed) ? confirmed.sequence : 0, ...pending.map(x => x.sequence));
-  pending.push({ ...state, id, tagHash: hash(tag), sequence });
-  write(p, k.pending, pending.slice(-MAX_PENDING));
-  return tag;
+/** The caller owns the XML. An async index operation must never supply message text. */
+export async function prepareSnapshot(chat: string, scope: string, content: string,
+  at: number, day: string, id: string, tag: string, trace = new SnapshotTrace()): Promise<"pending" | "unchanged"> {
+  if (!probed) { probed = true; void probeDispatch(); }
+  trace.stage = "normalize";
+  const state = describe(content, scope, at, day, trace);
+  const tagHash = hash(tag, "tag", trace);
+  trace.beginTransaction("prepare");
+  const decision = await transactEnvironmentSnapshot(chat, trace, entry => {
+    const { confirmed, pending } = entry;
+    if (validConfirmed(confirmed) && same(state, confirmed)) return "unchanged";
+    const sequence = 1 + Math.max(validConfirmed(confirmed) ? confirmed.sequence : 0, ...pending.map(x => x.sequence));
+    pending.push({ ...state, id, tagHash, sequence });
+    entry.pending = pending.slice(-MAX_PENDING);
+    return "pending";
+  });
+  trace.verifyReturn(decision);
+  if (decision !== "pending" && decision !== "unchanged") throw new Error("snapshot status unavailable");
+  return decision;
 }
 
-export function acknowledgeSnapshot(p: Prefs, chat: string, message: string, messageAt: number): boolean {
+export async function acknowledgeSnapshot(chat: string, message: string, messageAt: number, trace = new SnapshotTrace()): Promise<boolean> {
+  trace.stage = "receipt.parse";
   if (!chat || !Number.isSafeInteger(messageAt) || messageAt <= 0) return false;
-  const k = keys(chat);
   const start = message.indexOf(`<attachment id="${SNAPSHOT_PREFIX}`);
   if (start < 0) return false;
   const end = message.indexOf('</attachment>', start);
   if (end < 0) return false;
   const tag = message.slice(start, end + '</attachment>'.length);
   const id = tag.slice('<attachment id="'.length, tag.indexOf('"', '<attachment id="'.length));
-  const candidate = candidates(p, k.pending).find(c => c.id === id);
-  if (!candidate || hash(tag) !== candidate.tagHash) return false;
-  const previous: Confirmed | null = read(p, k.confirmed);
-  if (validConfirmed(previous) && (previous.id === id || previous.messageAt > messageAt ||
-    (previous.messageAt === messageAt && previous.sequence >= candidate.sequence))) return false;
-  write(p, k.confirmed, { ...candidate, messageAt });
-  // Consume this token so quoting an older attachment cannot roll back the baseline.
-  write(p, k.pending, candidates(p, k.pending).filter(c => c.id !== id));
-  return true;
+  trace.beginTransaction("receipt");
+  const result = await transactEnvironmentSnapshot(chat, trace, entry => {
+    const previous = entry.confirmed;
+    if (previous?.id === id) { trace.stage = "receipt.duplicate"; return "ignored"; }
+    const candidate = entry.pending.find(c => c.id === id);
+    if (!candidate) { trace.stage = "receipt.no-candidate"; return "ignored"; }
+    if (hash(tag, "receipt", trace) !== candidate.tagHash) { trace.stage = "receipt.tag-mismatch"; return "ignored"; }
+    if (validConfirmed(previous) && (previous.messageAt > messageAt ||
+        (previous.messageAt === messageAt && previous.sequence >= candidate.sequence))) {
+      trace.stage = "receipt.older";
+      return "ignored";
+    }
+    entry.confirmed = { ...candidate, messageAt };
+    entry.pending = entry.pending.filter(c => c.id !== id);
+    return "confirmed";
+  });
+  trace.verifyReturn(result);
+  if (result !== "confirmed" && result !== "ignored") throw new Error("snapshot receipt status unavailable");
+  return result === "confirmed";
 }

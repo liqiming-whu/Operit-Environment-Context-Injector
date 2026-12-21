@@ -3,6 +3,12 @@ Object.defineProperty(exports, "__esModule", { value: true });
 exports.default = Screen;
 const snapshot_1 = require("../snapshot");
 const shared_1 = require("../shared");
+const read = () => withContext("main", {}, () => loadSettings());
+const write = (changes) => withContext("main", { changes }, () => saveSettings(changes));
+const writeProfile = (id, profile) => withContext("main", { id, profile }, () => saveCharacterProfile(id, profile));
+const importProfile = (id, name) => withContext("main", { id, name }, () => importLegacyCharacter(id, name));
+const moveEvent = (id, index, event) => withContext("main", { id, index, event }, () => movePublicAnniversary(id, index, event));
+const previewInMain = (force, role) => withContext("main", { force, role }, () => previewRole(force, role));
 function state(ctx, key, initial) {
     const pair = ctx.useState(key, initial);
     return { value: pair[0], set: pair[1] };
@@ -54,7 +60,6 @@ function card(ctx, children) {
 function Screen(ctx) {
     const initial = shared_1.DEFAULT_SETTINGS;
     const master = state(ctx, "master", initial.masterEnabled);
-    const recall = state(ctx, "relatedMemoryEnabled", initial.relatedMemoryEnabled);
     const persist = state(ctx, "persist", initial.persistInjectedContent);
     const timeout = state(ctx, "timeout", String(initial.injectionTimeoutSeconds));
     const weatherRefreshInterval = state(ctx, "weatherRefreshInterval", String(initial.weatherRefreshIntervalMinutes));
@@ -105,7 +110,6 @@ function Screen(ctx) {
     const sync = (next) => {
         master.set(next.masterEnabled);
         persist.set(next.persistInjectedContent);
-        recall.set(next.relatedMemoryEnabled);
         timeout.set(String(next.injectionTimeoutSeconds));
         weatherRefreshInterval.set(String(next.weatherRefreshIntervalMinutes));
         locationRefreshInterval.set(String(next.locationRefreshIntervalMinutes));
@@ -135,9 +139,9 @@ function Screen(ctx) {
         reverse.set(next.reverseGeocodingProvider);
         weather.set(next.weatherProvider);
     };
-    const patch = (value, target = "general", success = "") => {
+    const patch = async (value, target = "general", success = "") => {
         try {
-            sync((0, shared_1.saveSettings)(value));
+            sync(await write(value));
             notify(target, success);
             return true;
         }
@@ -146,7 +150,7 @@ function Screen(ctx) {
             return false;
         }
     };
-    const saveTimeout = () => {
+    const saveTimeout = async () => {
         const seconds = Number(timeout.value.trim());
         if (!Number.isFinite(seconds) || seconds < 3 || seconds > 60) {
             notify("timeout", "注入超时必须是 3 至 60 秒之间的整数。");
@@ -154,7 +158,7 @@ function Screen(ctx) {
         }
         return patch({ injectionTimeoutSeconds: Math.round(seconds) }, "timeout", "设置已保存。");
     };
-    const saveRefreshIntervals = () => {
+    const saveRefreshIntervals = async () => {
         const weatherMinutes = Number(weatherRefreshInterval.value.trim());
         const locationMinutes = Number(locationRefreshInterval.value.trim());
         if (!Number.isFinite(weatherMinutes) || weatherMinutes < 5 || weatherMinutes > 180) {
@@ -170,17 +174,17 @@ function Screen(ctx) {
             locationRefreshIntervalMinutes: Math.round(locationMinutes),
         }, "refresh", "设置已保存。");
     };
-    const saveDeviceName = () => {
-        patch({ customDeviceName: customDeviceName.value }, "device", "设置已保存。");
+    const saveDeviceName = async () => {
+        await patch({ customDeviceName: customDeviceName.value }, "device", "设置已保存。");
     };
-    const saveManualAddress = () => {
+    const saveManualAddress = async () => {
         if (!manualAddress.value.trim()) {
             notify("address", "手动地址不能为空。");
             return false;
         }
         return patch({ manualAddress: manualAddress.value }, "address", "设置已保存。");
     };
-    const updateBindings = (next) => {
+    const updateBindings = async (next) => {
         if (running.value) {
             notify("general", "预览正在运行，请完成后再更改绑定。");
             return;
@@ -190,17 +194,17 @@ function Screen(ctx) {
             notify("general", "当前角色有未保存修改，请先保存或放弃，再取消勾选。");
             return;
         }
-        if (patch({ boundCharacterCardIds: next }) && leaving)
-            loadRole("", (0, shared_1.loadSettings)());
+        if (await patch({ boundCharacterCardIds: next }) && leaving)
+            loadRole("", await read());
     };
-    const toggleBoundCharacterCard = (cardId) => {
-        updateBindings(boundCharacterCardIds.value.includes(cardId)
+    const toggleBoundCharacterCard = async (cardId) => {
+        await updateBindings(boundCharacterCardIds.value.includes(cardId)
             ? boundCharacterCardIds.value.filter(id => id !== cardId)
             : [...boundCharacterCardIds.value, cardId]);
     };
     const validOptionalDate = (value) => !value.trim() || /^(?:\d{4}-)?\d{2}-\d{2}$/.test(value.trim());
     const validOptionalFullDate = (value) => !value.trim() || /^\d{4}-\d{2}-\d{2}$/.test(value.trim());
-    const saveIdentityAndDates = () => {
+    const saveIdentityAndDates = async () => {
         if (!validOptionalDate(userBirthday.value)) {
             notify("identity", "生日必须使用 MM-DD 或 YYYY-MM-DD 格式，或留空。");
             return false;
@@ -215,7 +219,7 @@ function Screen(ctx) {
             userBirthday: userBirthday.value,
         }, "identity", "名称、地区和生日设置已保存。");
     };
-    const saveWellbeing = () => {
+    const saveWellbeing = async () => {
         if (![userCycleStartDate.value, pregnancyStartDate.value].every(validOptionalFullDate)) {
             notify("wellbeing", "经期起始日期和怀孕时间必须使用 YYYY-MM-DD 格式，或留空。");
             return false;
@@ -236,7 +240,7 @@ function Screen(ctx) {
             userPregnancyStartDate: pregnancyStartDate.value,
         }, "wellbeing", "生理状态设置已保存。");
     };
-    const addAnniversary = () => {
+    const addAnniversary = async () => {
         const name = anniversaryName.value.trim();
         const date = anniversaryDate.value.trim();
         if (!name || !/^(?:\d{4}-)?\d{2}-\d{2}$/.test(date)) {
@@ -244,21 +248,21 @@ function Screen(ctx) {
             return;
         }
         const next = [...anniversaries.value, { id: (0, shared_1.createAnniversaryId)(anniversaries.value), name, date, type: "anniversary" }];
-        if (!patch({ anniversaries: next }, "anniversary", "纪念日已添加。"))
+        if (!await patch({ anniversaries: next }, "anniversary", "纪念日已添加。"))
             return;
         anniversaryName.set("");
         anniversaryDate.set("");
     };
-    const saveAnniversaryDate = (event) => {
+    const saveAnniversaryDate = async (event) => {
         const date = (anniversaryDates.value[event.id] ?? event.date).trim();
         const target = `anniversary-${event.id}`;
         if (!validOptionalDate(date)) {
             notify(target, "纪念日日期必须使用 MM-DD 或 YYYY-MM-DD 格式，或留空。");
             return;
         }
-        patch({ anniversaries: anniversaries.value.map(item => item.id === event.id ? { ...item, date } : item) }, date ? target : "anniversary", date ? "纪念日已保存。" : "纪念日日期已清空，不再注入。");
+        await patch({ anniversaries: anniversaries.value.map(item => item.id === event.id ? { ...item, date } : item) }, date ? target : "anniversary", date ? "纪念日已保存。" : "纪念日日期已清空，不再注入。");
     };
-    const applyPendingTextSettings = () => {
+    const applyPendingTextSettings = async () => {
         const seconds = Number(timeout.value.trim());
         if (!Number.isFinite(seconds) || seconds < 3 || seconds > 60) {
             notify("timeout", "注入超时必须是 3 至 60 秒之间的整数。");
@@ -290,7 +294,7 @@ function Screen(ctx) {
             }
         }
         try {
-            sync((0, shared_1.saveSettings)({
+            sync(await write({
                 injectionTimeoutSeconds: Math.round(seconds),
                 customDeviceName: customDeviceName.value,
                 manualAddress: manualAddress.value,
@@ -316,13 +320,13 @@ function Screen(ctx) {
             notify("roles", "请先保存或放弃角色修改，再预览。");
             return;
         }
-        if (!applyPendingTextSettings())
+        if (!await applyPendingTextSettings())
             return;
         running.set(true);
         notify("preview", manualTest ? "正在手动测试环境采集…" : "正在生成预览…");
         const started = Date.now();
         try {
-            const content = await (0, shared_1.buildEnvironmentPreview)((0, shared_1.loadSettings)(), manualTest, selectedRole.value ? { type: "character_card", id: selectedRole.value, name: roleName(selectedRole.value) } : undefined);
+            const { content } = await previewInMain(manualTest, selectedRole.value ? { type: "character_card", id: selectedRole.value, name: roleName(selectedRole.value) } : null);
             preview.set(content || "当前角色被关闭/不在绑定范围，或没有有效注入内容。");
             const elapsed = ((Date.now() - started) / 1000).toFixed(1);
             const partial = content.includes("错误:");
@@ -361,17 +365,17 @@ function Screen(ctx) {
         roleEventDate.set("");
         preview.set("角色已切换，请重新生成预览。");
     };
-    const chooseRole = (id) => {
+    const chooseRole = async (id) => {
         if (running.value)
             return;
         if (roleDirty.value || roleEventName.value || roleEventDate.value) {
             notify("roles", "有未保存的角色资料，请先保存或放弃修改，再切换角色。");
             return;
         }
-        loadRole(id, (0, shared_1.loadSettings)());
+        loadRole(id, await read());
         notify("roles", "");
     };
-    const saveRole = () => {
+    const saveRole = async () => {
         const p = roleDraft.value;
         if (!selectedRole.value)
             return;
@@ -387,7 +391,7 @@ function Screen(ctx) {
             return;
         }
         try {
-            const settings = (0, shared_1.saveCharacterProfile)(selectedRole.value, { ...p, displayName: roleName(selectedRole.value) });
+            const settings = await writeProfile(selectedRole.value, { ...p, displayName: roleName(selectedRole.value) });
             loadRole(selectedRole.value, settings);
             notify("roles", "本角色档案已保存。");
         }
@@ -420,8 +424,8 @@ function Screen(ctx) {
             ])) : [ctx.UI.Text({ text: "尚未勾选角色，请在上方“绑定角色卡”中选择要配置的角色。未勾选档案仅隐藏，不会删除；绑定为空仍保持原有“不限制注入”的规则。", padding: 14, style: "bodySmall" })]),
             ...(roleSettings.value.pendingLegacyCharacter ? [ctx.UI.Text({ text: "发现待分配的旧角色资料。升级后不再向所有角色注入；请选择目标后导入。公共纪念日保持原样。", padding: 14 }),
                 ctx.UI.Button({ text: "将旧角色资料导入所选角色", enabled: !!selectedRole.value && !roleDirty.value && !roleEventName.value && !roleEventDate.value && !running.value,
-                    onClick: () => { try {
-                        loadRole(selectedRole.value, (0, shared_1.importLegacyCharacter)(selectedRole.value, roleName(selectedRole.value)));
+                    onClick: async () => { try {
+                        loadRole(selectedRole.value, await importProfile(selectedRole.value, roleName(selectedRole.value)));
                         notify("roles", "旧资料已导入；其他角色不受影响。");
                     }
                     catch (e) {
@@ -459,15 +463,15 @@ function Screen(ctx) {
                         roleEventDate.set("");
                     } }),
                 ctx.UI.Button({ text: "保存本角色档案", enabled: !running.value, onClick: saveRole }),
-                ctx.UI.Button({ text: "放弃角色修改", enabled: !running.value, onClick: () => { loadRole(selectedRole.value, (0, shared_1.loadSettings)()); notify("roles", "已放弃未保存修改。"); } }),
+                ctx.UI.Button({ text: "放弃角色修改", enabled: !running.value, onClick: async () => { loadRole(selectedRole.value, await read()); notify("roles", "已放弃未保存修改。"); } }),
                 ctx.UI.Button({ text: confirmClear.value ? "确认清空本角色档案" : "清空本角色档案", enabled: !running.value,
-                    onClick: () => {
+                    onClick: async () => {
                         if (!confirmClear.value) {
                             confirmClear.set(true);
                             return;
                         }
                         try {
-                            loadRole(selectedRole.value, (0, shared_1.saveCharacterProfile)(selectedRole.value, null));
+                            loadRole(selectedRole.value, await writeProfile(selectedRole.value, null));
                             notify("roles", "本角色档案已清空，恢复默认；公共设置不变。");
                         }
                         catch (e) {
@@ -490,11 +494,9 @@ function Screen(ctx) {
         title(ctx, "settings", "注入规则"),
         ...feedback("general"),
         card(ctx, [
-            toggle(ctx, "启用环境信息注入", "与输入框菜单中的总开关联动", master.value, value => patch({ masterEnabled: value })),
+            toggle(ctx, "启用环境信息注入", "与输入框菜单联动。请勿与官方额外信息注入重复开启相同项目。", master.value, value => patch({ masterEnabled: value })),
             divider(ctx),
             toggle(ctx, "注入内容随消息保存", `开启后随消息保存。${snapshot_1.SNAPSHOT_TIME_RULE}减少重复附件，有助于提高提示缓存命中率，不保证每轮命中。关闭后每轮仅临时注入。`, persist.value, value => patch({ persistInjectedContent: value })),
-            divider(ctx),
-            toggle(ctx, "注入相关记忆", "默认关闭。按当前角色卡的记忆空间，只用本条消息正文检索。随消息保存时，同一聊天切换角色仍会重放已保存的记忆；关闭只停止新增。需要严格隔离时请分开聊天。", recall.value, value => patch({ relatedMemoryEnabled: value })),
             divider(ctx),
             ctx.UI.Column({ padding: { horizontal: 14, vertical: 12 }, spacing: 8 }, [
                 ctx.UI.TextField({
@@ -505,7 +507,7 @@ function Screen(ctx) {
                 }),
                 ctx.UI.Text({ text: "允许 3–60 秒，默认 10 秒。", style: "bodySmall", color: "onSurfaceVariant" }),
                 ...feedback("timeout"),
-                ctx.UI.Button({ text: "保存设置", fillMaxWidth: true, onClick: () => { saveTimeout(); } }),
+                ctx.UI.Button({ text: "保存设置", fillMaxWidth: true, onClick: async () => { await saveTimeout(); } }),
             ]),
         ]),
         title(ctx, "bolt", "注入项目"),
@@ -514,13 +516,13 @@ function Screen(ctx) {
             divider(ctx),
             toggle(ctx, "日期", "本地日期和星期", injectDate.value, value => patch({ injectDate: value })),
             divider(ctx),
-            toggle(ctx, "天气", "当前天气、温度、湿度和风速", injectWeather.value, value => patch({ injectWeather: value })),
+            toggle(ctx, "天气", "天气与地址服务会接收坐标或手动地址，附件不含坐标。", injectWeather.value, value => patch({ injectWeather: value })),
             divider(ctx),
             toggle(ctx, "地点", "地址、精度和数据来源", injectLocation.value, value => patch({ injectLocation: value })),
             divider(ctx),
             toggle(ctx, "电量", "电池百分比与充电状态", injectBattery.value, value => patch({ injectBattery: value })),
             divider(ctx),
-            toggle(ctx, "设备信息", "设备名称、型号和 Android 版本", injectDevice.value, value => patch({ injectDevice: value })),
+            toggle(ctx, "设备信息", "设备名称、型号及可用的系统版本", injectDevice.value, value => patch({ injectDevice: value })),
             divider(ctx),
             toggle(ctx, "日历", "星期、工作日/节假日、农历和下个节假日", injectCalendar.value, value => patch({ injectCalendar: value })),
             divider(ctx),
@@ -540,7 +542,7 @@ function Screen(ctx) {
                     onValueChange: customDeviceName.set,
                     singleLine: true,
                 }),
-                ctx.UI.Text({ text: "非空时优先使用自定义名称；留空时读取系统设备名称。", style: "bodySmall", color: "onSurfaceVariant" }),
+                ctx.UI.Text({ text: "留空时使用宿主提供的设备名称，缺失时使用厂商和型号。", style: "bodySmall", color: "onSurfaceVariant" }),
                 ...feedback("device"),
                 ctx.UI.Button({ text: "保存设置", fillMaxWidth: true, onClick: saveDeviceName }),
             ]),
@@ -550,7 +552,7 @@ function Screen(ctx) {
             ctx.UI.Column({ padding: { horizontal: 14, vertical: 12 }, spacing: 8 }, [
                 ctx.UI.Text({
                     text: boundCharacterCardIds.value.length === 0
-                        ? "当前不限制角色卡，所有对话都可注入。"
+                        ? "当前不限制角色卡。群聊不注入个人生日或生理状态。"
                         : `已选择 ${boundCharacterCardIds.value.length} 张角色卡，仅这些角色卡可注入。`,
                     style: "bodySmall",
                     color: boundCharacterCardIds.value.length === 0 ? "onSurfaceVariant" : "primary",
@@ -583,7 +585,7 @@ function Screen(ctx) {
                 ctx.UI.Text({ text: "CN 使用内置 chinese-days；其他两字母代码使用 Nager.Date 公共 API。", style: "bodySmall", color: "onSurfaceVariant" }),
                 ctx.UI.TextField({ label: "用户生日", placeholder: "MM-DD 或 YYYY-MM-DD；留空不注入", value: userBirthday.value, onValueChange: userBirthday.set, singleLine: true }),
                 ...feedback("identity"),
-                ctx.UI.Button({ text: "保存名称、地区和生日", fillMaxWidth: true, onClick: () => { saveIdentityAndDates(); } }),
+                ctx.UI.Button({ text: "保存名称、地区和生日", fillMaxWidth: true, onClick: async () => { await saveIdentityAndDates(); } }),
             ]),
         ]),
         title(ctx, "event", "公共自定义纪念日"),
@@ -606,13 +608,13 @@ function Screen(ctx) {
                         ...feedback(`anniversary-${event.id}`),
                         ctx.UI.Button({ text: "保存纪念日日期", fillMaxWidth: true, onClick: () => saveAnniversaryDate(event) }),
                         ctx.UI.Button({ text: "移入所选角色", enabled: !!selectedRole.value && !roleDirty.value && !running.value,
-                            onClick: () => {
+                            onClick: async () => {
                                 if (roleDirty.value || roleEventName.value || roleEventDate.value || (anniversaryDates.value[event.id] ?? event.date) !== event.date) {
                                     notify("anniversary", "请先保存或放弃角色草稿和公共日期修改。");
                                     return;
                                 }
                                 try {
-                                    const next = (0, shared_1.movePublicAnniversary)(selectedRole.value, eventIndex, event);
+                                    const next = await moveEvent(selectedRole.value, eventIndex, event);
                                     sync(next);
                                     loadRole(selectedRole.value, next);
                                     anniversaryDates.set({});
@@ -624,7 +626,7 @@ function Screen(ctx) {
                             } }),
                         ctx.UI.Button({
                             text: "删除",
-                            onClick: () => { patch({ anniversaries: anniversaries.value.filter(item => item.id !== event.id) }, "anniversary", "纪念日已删除，不再注入。"); },
+                            onClick: async () => { await patch({ anniversaries: anniversaries.value.filter(item => item.id !== event.id) }, "anniversary", "纪念日已删除，不再注入。"); },
                         }),
                     ]))
                     : [ctx.UI.Text({ text: "尚未添加自定义纪念日。", style: "bodySmall", color: "onSurfaceVariant" })]),
@@ -644,7 +646,7 @@ function Screen(ctx) {
                 ctx.UI.TextField({ label: "怀孕时间", placeholder: "YYYY-MM-DD；留空不注入", value: pregnancyStartDate.value, onValueChange: pregnancyStartDate.set, singleLine: true }),
                 ctx.UI.Text({ text: "孕期有效时，对应对象不会重复注入经期状态。", style: "bodySmall", color: "onSurfaceVariant" }),
                 ...feedback("wellbeing"),
-                ctx.UI.Button({ text: "保存经期和孕期", fillMaxWidth: true, onClick: () => { saveWellbeing(); } }),
+                ctx.UI.Button({ text: "保存经期和孕期", fillMaxWidth: true, onClick: async () => { await saveWellbeing(); } }),
             ]),
         ]),
         title(ctx, "locationOn", "地点来源"),
@@ -665,7 +667,7 @@ function Screen(ctx) {
                     singleLine: true,
                 }),
                 ...feedback("address"),
-                ctx.UI.Button({ text: "保存设置", fillMaxWidth: true, onClick: () => { saveManualAddress(); } }),
+                ctx.UI.Button({ text: "保存设置", fillMaxWidth: true, onClick: async () => { await saveManualAddress(); } }),
             ]),
         ]));
     }
@@ -712,7 +714,7 @@ function Screen(ctx) {
             }),
             ctx.UI.Text({ text: "默认 10 分钟；自动模式按当前坐标复用地址解析，移动后自动切换；手动测试会强制刷新。", style: "bodySmall", color: "onSurfaceVariant" }),
             ...feedback("refresh"),
-            ctx.UI.Button({ text: "保存设置", fillMaxWidth: true, onClick: () => { saveRefreshIntervals(); } }),
+            ctx.UI.Button({ text: "保存设置", fillMaxWidth: true, onClick: async () => { await saveRefreshIntervals(); } }),
         ]),
     ]));
     children.push(title(ctx, "visibility", "预览与测试"));
@@ -731,7 +733,7 @@ function Screen(ctx) {
     children.push(ctx.UI.Card({ fillMaxWidth: true, containerColor: "secondaryContainer" }, [
         ctx.UI.Text({
             padding: 12,
-            text: `${master.value ? "已启用" : "已关闭"}；${persist.value ? "随消息保存" : "仅临时发给模型"}；相关记忆：${recall.value ? "开启" : "关闭"}；角色卡：${boundCharacterCardIds.value.length ? `限定 ${boundCharacterCardIds.value.length} 张` : "不限制"}；名称：${userName.value || "用户"}；角色档案：${Object.keys(roleSettings.value.characterProfiles).length} 个；日历：${injectCalendar.value ? countryCode.value || "CN" : "关闭"}；纪念日：${anniversariesEnabled.value ? `${anniversaries.value.length} 个自定义` : "关闭"}；经期：${cycleEnabled.value ? "开启" : "关闭"}；孕期：${pregnancyEnabled.value ? "开启" : "关闭"}；设备名：${customDeviceName.value.trim() || "系统名称"}；地点：${locationMode.value === "auto" ? "自动定位" : manualAddress.value || "未填写"}；天气：${weather.value}。`,
+            text: `${master.value ? "已启用" : "已关闭"}；${persist.value ? "随消息保存" : "仅临时发给模型"}；角色卡：${boundCharacterCardIds.value.length ? `限定 ${boundCharacterCardIds.value.length} 张` : "不限制"}；名称：${userName.value || "用户"}；角色档案：${Object.keys(roleSettings.value.characterProfiles).length} 个；日历：${injectCalendar.value ? countryCode.value || "CN" : "关闭"}；纪念日：${anniversariesEnabled.value ? `${anniversaries.value.length} 个自定义` : "关闭"}；经期：${cycleEnabled.value ? "开启" : "关闭"}；孕期：${pregnancyEnabled.value ? "开启" : "关闭"}；设备名：${customDeviceName.value.trim() || "系统名称"}；地点：${locationMode.value === "auto" ? "自动定位" : manualAddress.value || "未填写"}；天气：${weather.value}。`,
             style: "bodySmall",
             color: "onSecondaryContainer",
         }),
@@ -743,12 +745,23 @@ function Screen(ctx) {
         onLoad: async () => {
             if (!initialized.value) {
                 initialized.set(true);
-                const loaded = (0, shared_1.loadSettings)();
+                let loaded;
+                try {
+                    loaded = await read();
+                }
+                catch {
+                    initialized.set(false);
+                    notify("general", "设置读取失败，请重新打开设置页。");
+                    return;
+                }
                 sync(loaded);
                 roleSettings.set(loaded);
                 characterCardsLoading.set(true);
                 try {
-                    availableCharacterCards.set(await (0, shared_1.listCharacterCards)());
+                    availableCharacterCards.set(await withContext("main", {}, () => listCharacterCards()));
+                }
+                catch {
+                    notify("general", "无法读取角色卡列表，请检查角色卡插件是否已启用。");
                 }
                 finally {
                     characterCardsLoading.set(false);

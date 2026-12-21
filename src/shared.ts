@@ -1,6 +1,6 @@
-import { prepareSnapshot, SNAPSHOT_NOTE } from "./snapshot";
-const SETTINGS_PREFS_NAME = "toolpkg_environment_context_injector";
-const SETTINGS_KEY = "environment_context_injector_settings";
+import { prepareSnapshot, SNAPSHOT_NOTE, SNAPSHOT_PREFIX, SnapshotTrace } from "./snapshot";
+import { serialQueue, within } from "./host";
+export type ActivePrompt = { type: "character_card" | "character_group" | "unknown"; id: string; name: string };
 const LOCATION_CACHE_KEY = "environment_context_location_cache";
 const WEATHER_CACHE_KEY = "environment_context_weather_cache";
 const ATTACHMENT_ID_PREFIX = "environment_context_bundle_";
@@ -43,7 +43,6 @@ export type EnvironmentInjectionSettings = {
 
   masterEnabled: boolean;
   persistInjectedContent: boolean;
-  relatedMemoryEnabled: boolean;
   injectionTimeoutSeconds: number;
   weatherRefreshIntervalMinutes: number;
   locationRefreshIntervalMinutes: number;
@@ -85,7 +84,6 @@ export const DEFAULT_SETTINGS: EnvironmentInjectionSettings = {
   userPregnancyStartDate: "", characterPregnancyStartDate: "",
   masterEnabled: false,
   persistInjectedContent: true,
-  relatedMemoryEnabled: false,
   injectionTimeoutSeconds: 10,
   weatherRefreshIntervalMinutes: 30,
   locationRefreshIntervalMinutes: 10,
@@ -135,18 +133,6 @@ export type LocationSnapshot = {
   addressProvider: string;
   addressWarnings: string[];
 };
-
-export function getAppContext(): any {
-  return typeof Java.getApplicationContext === "function"
-    ? Java.getApplicationContext()
-    : null;
-}
-
-export function getPrefs(): any {
-  const context = getAppContext();
-  if (!context) throw new Error("application context unavailable");
-  return context.getSharedPreferences(SETTINGS_PREFS_NAME, 0);
-}
 
 function clampInteger(value: unknown, min: number, max: number, fallback: number): number {
   const number = Number(value);
@@ -235,7 +221,6 @@ function sanitizeSettings(input?: Partial<EnvironmentInjectionSettings> | null, 
     userPregnancyStartDate: normalizeFullDate(input?.userPregnancyStartDate ?? (input?.pregnancyOwner !== "character" ? input?.pregnancyStartDate : "")),
     characterPregnancyStartDate: normalizeFullDate(input?.characterPregnancyStartDate),
     masterEnabled: Boolean(input?.masterEnabled ?? DEFAULT_SETTINGS.masterEnabled),
-    relatedMemoryEnabled: input?.relatedMemoryEnabled === true,
     persistInjectedContent: Boolean(input?.persistInjectedContent ?? DEFAULT_SETTINGS.persistInjectedContent),
     injectionTimeoutSeconds: clampInteger(input?.injectionTimeoutSeconds, 3, 60, 10),
     weatherRefreshIntervalMinutes: clampInteger(input?.weatherRefreshIntervalMinutes, 5, 180, 30),
@@ -267,7 +252,7 @@ function sanitizeSettings(input?: Partial<EnvironmentInjectionSettings> | null, 
     pregnancyOwner: input?.pregnancyOwner === "character" ? "character" : "user",
     pregnancyStartDate: normalizeFullDate(input?.pregnancyStartDate),
     boundCharacterCardIds: Array.from(new Set((Array.isArray(input?.boundCharacterCardIds) ? input.boundCharacterCardIds : [])
-      .map(id => clean(id, 120)).filter(Boolean))).slice(0, 100),
+      .filter(id => typeof id === "string" && id && id === id.trim()))).slice(0, 100),
     locationMode,
     manualAddress: clean(input?.manualAddress ?? DEFAULT_SETTINGS.manualAddress, 120),
     usePreciseLocation: Boolean(input?.usePreciseLocation ?? DEFAULT_SETTINGS.usePreciseLocation),
@@ -280,56 +265,78 @@ function sanitizeSettings(input?: Partial<EnvironmentInjectionSettings> | null, 
   };
 }
 
-export function loadSettings(): EnvironmentInjectionSettings {
-  try {
-    const raw = String(getPrefs().getString(SETTINGS_KEY, "") || "").trim();
-    return raw ? sanitizeSettings(JSON.parse(raw)) : { ...DEFAULT_SETTINGS };
-  } catch {
-    return { ...DEFAULT_SETTINGS };
-  }
+const serialized = serialQueue();
+const openSettings = () => PluginConfig.use("environment", { settings: "", preV3: "" });
+
+function decode(raw: string): EnvironmentInjectionSettings {
+  return sanitizeSettings(raw ? JSON.parse(raw) : DEFAULT_SETTINGS);
+}
+export function loadSettings(): Promise<EnvironmentInjectionSettings> {
+  return serialized(async () => decode((await openSettings()).settings));
 }
 
-export function saveSettings(patch: Partial<EnvironmentInjectionSettings>): EnvironmentInjectionSettings {
-  const prefs = getPrefs();
-  const raw = String(prefs.getString(SETTINGS_KEY, "") || "");
-  if (raw && Number(JSON.parse(raw).schemaVersion || 0) < 3 && !prefs.getString(SETTINGS_KEY + "_pre_v3", ""))
-    prefs.edit().putString(SETTINGS_KEY + "_pre_v3", raw).apply();
-  const next = sanitizeSettings({ ...loadSettings(), ...patch });
-  getPrefs().edit().putString(SETTINGS_KEY, JSON.stringify(next)).apply();
-  return next;
+// A single JSON value keeps profile IDs opaque, even when a key is "__proto__".
+function changeSettings(change: (current: EnvironmentInjectionSettings) => Partial<EnvironmentInjectionSettings>) {
+  return serialized(async () => {
+    const config = await openSettings();
+    const raw = config.settings;
+    const current = decode(raw);
+    const next = sanitizeSettings({ ...current, ...change(current) });
+    if (raw && Number(JSON.parse(raw).schemaVersion || 0) < 3 && !config.preV3) {
+      config.preV3 = raw;
+      await PluginConfig.flush(config);
+    }
+    config.settings = JSON.stringify(next);
+    try { await PluginConfig.flush(config); }
+    catch (error) { config.settings = raw; throw error; }
+    return next;
+  });
+}
+export function saveSettings(patch: Partial<EnvironmentInjectionSettings>) {
+  return changeSettings(() => patch);
 }
 
-export function saveCharacterProfile(id: string, profile: Partial<CharacterProfile> | null): EnvironmentInjectionSettings {
-  if (!id || id !== id.trim()) throw new Error("无效的角色卡 ID");
-  const profiles = normalizeProfiles(loadSettings().characterProfiles);
-  if (profile === null) delete profiles[id];
-  else profiles[id] = normalizeCharacterProfile(profile);
-  return saveSettings({ characterProfiles: profiles });
+export function toggleInjection() {
+  return changeSettings(current => ({ masterEnabled: !current.masterEnabled }));
 }
-export function importLegacyCharacter(id: string, displayName: string): EnvironmentInjectionSettings {
-  const settings = loadSettings();
-  if (!id || id !== id.trim()) throw new Error("请先选择角色卡");
-  if (!settings.pendingLegacyCharacter) throw new Error("没有待导入的旧角色资料");
-  if (Object.prototype.hasOwnProperty.call(settings.characterProfiles, id)) throw new Error("目标已有档案，请先备份并清空后再导入");
-  const profiles = normalizeProfiles(settings.characterProfiles);
-  profiles[id] = normalizeCharacterProfile({ ...settings.pendingLegacyCharacter, displayName });
-  return saveSettings({ characterProfiles: profiles, pendingLegacyCharacter: null });
+
+export function saveCharacterProfile(id: string, profile: Partial<CharacterProfile> | null) {
+  return changeSettings(settings => {
+    if (!id || id !== id.trim()) throw new Error("无效的角色卡 ID");
+    const profiles = normalizeProfiles(settings.characterProfiles);
+    if (profile === null) delete profiles[id];
+    else profiles[id] = normalizeCharacterProfile(profile);
+    return { characterProfiles: profiles };
+  });
 }
-export function movePublicAnniversary(id: string, index: number, expected: AnniversarySetting): EnvironmentInjectionSettings {
-  if (!id || id !== id.trim()) throw new Error("请先选择目标角色卡");
-  const settings = loadSettings();
-  if (!Number.isInteger(index) || index < 0 || JSON.stringify(settings.anniversaries[index]) !== JSON.stringify(expected))
-    throw new Error("公共纪念日已变化，请重新加载后操作");
-  const profiles = normalizeProfiles(settings.characterProfiles);
-  const profile = normalizeCharacterProfile(Object.prototype.hasOwnProperty.call(profiles, id) ? profiles[id] : undefined);
-  if (profile.anniversaries.length >= 100) throw new Error("本角色纪念日已达 100 条上限");
-  profile.anniversaries.push({ ...expected, id: createAnniversaryId(profile.anniversaries) });
-  profiles[id] = profile;
-  return saveSettings({ characterProfiles: profiles, anniversaries: settings.anniversaries.filter((_, i) => i !== index) });
+export function importLegacyCharacter(id: string, displayName: string) {
+  return changeSettings(settings => {
+    if (!id || id !== id.trim()) throw new Error("请先选择角色卡");
+    if (!settings.pendingLegacyCharacter) throw new Error("没有待导入的旧角色资料");
+    if (Object.prototype.hasOwnProperty.call(settings.characterProfiles, id)) throw new Error("目标已有档案，请先备份并清空后再导入");
+    const profiles = normalizeProfiles(settings.characterProfiles);
+    profiles[id] = normalizeCharacterProfile({ ...settings.pendingLegacyCharacter, displayName });
+    return { characterProfiles: profiles, pendingLegacyCharacter: null };
+  });
 }
-export function resolveCharacterSettings(settingsInput: EnvironmentInjectionSettings, activePrompt?: ToolPkg.ActivePromptSnapshot | null): EnvironmentInjectionSettings {
+export function movePublicAnniversary(id: string, index: number, expected: AnniversarySetting) {
+  return changeSettings(settings => {
+    if (!id || id !== id.trim()) throw new Error("请先选择目标角色卡");
+    if (!Number.isInteger(index) || index < 0 || JSON.stringify(settings.anniversaries[index]) !== JSON.stringify(expected))
+      throw new Error("公共纪念日已变化，请重新加载后操作");
+    const profiles = normalizeProfiles(settings.characterProfiles);
+    const profile = normalizeCharacterProfile(Object.prototype.hasOwnProperty.call(profiles, id) ? profiles[id] : undefined);
+    if (profile.anniversaries.length >= 100) throw new Error("本角色纪念日已达 100 条上限");
+    profile.anniversaries.push({ ...expected, id: createAnniversaryId(profile.anniversaries) });
+    profiles[id] = profile;
+    return { characterProfiles: profiles, anniversaries: settings.anniversaries.filter((_, i) => i !== index) };
+  });
+}
+export function resolveCharacterSettings(settingsInput: EnvironmentInjectionSettings, activePrompt?: ActivePrompt | null): EnvironmentInjectionSettings {
   const settings = sanitizeSettings(settingsInput);
   const id = activePrompt?.type === "character_card" ? String(activePrompt.id || "").trim() : "";
+  // A shared group message cannot enforce individual user-visibility choices.
+  const personal = activePrompt?.type !== "character_group" && activePrompt?.type !== "unknown";
   const profile = id && Object.prototype.hasOwnProperty.call(settings.characterProfiles, id)
     ? settings.characterProfiles[id] : normalizeCharacterProfile();
   return {
@@ -340,58 +347,28 @@ export function resolveCharacterSettings(settingsInput: EnvironmentInjectionSett
     characterCycleStartDate: id && profile.cycleEnabled ? profile.cycleStartDate : "",
     characterCycleLength: profile.cycleLength, characterPeriodDuration: profile.periodDuration,
     characterPregnancyStartDate: id && profile.pregnancyEnabled ? profile.pregnancyStartDate : "",
-    userBirthday: profile.showUserBirthday ? settings.userBirthday : "",
-    userCycleStartDate: profile.showUserWellbeing ? settings.userCycleStartDate : "",
-    userPregnancyStartDate: profile.showUserWellbeing ? settings.userPregnancyStartDate : "",
+    userBirthday: personal && profile.showUserBirthday ? settings.userBirthday : "",
+    userCycleStartDate: personal && profile.showUserWellbeing ? settings.userCycleStartDate : "",
+    userPregnancyStartDate: personal && profile.showUserWellbeing ? settings.userPregnancyStartDate : "",
     anniversaries: [...settings.anniversaries, ...(id && profile.anniversariesEnabled ? profile.anniversaries : [])],
   };
 }
-export function getInjectionEnabled(): boolean {
-  return loadSettings().masterEnabled;
+// Keep raw coordinates out of persistent configuration. The preview and both
+// prompt hooks share these small caches in the main runtime.
+type CacheRecord = { cachedAt: number; value: unknown };
+const caches = new Map<string, Map<string, CacheRecord>>();
+function readCache<T>(category: string, key: string, minutes: number): T | null {
+  const record = caches.get(category)?.get(key);
+  if (!record) return null;
+  const age = Date.now() - record.cachedAt;
+  return age >= 0 && age < minutes * 60000 ? record.value as T : null;
 }
-
-export function setInjectionEnabled(enabled: boolean): EnvironmentInjectionSettings {
-  return saveSettings({ masterEnabled: enabled });
-}
-
-type CacheRecord<T> = { cachedAt: number; value: T };
-type CacheStore<T> = { version: 1; entries: Record<string, CacheRecord<T>> };
-
-function readCache<T>(preferenceKey: string, expectedKey: string, maxAgeMinutes: number): T | null {
-  try {
-    const raw = String(getPrefs().getString(preferenceKey, "") || "").trim();
-    if (!raw) return null;
-    const parsed = JSON.parse(raw) as CacheStore<T>;
-    const record = parsed?.entries?.[expectedKey];
-    if (!record) return null;
-    const cachedAt = Number(record.cachedAt);
-    const ageMs = Date.now() - cachedAt;
-    if (!Number.isFinite(cachedAt) || ageMs < 0 || ageMs >= maxAgeMinutes * 60_000) return null;
-    return record.value ?? null;
-  } catch {
-    return null;
-  }
-}
-
-function writeCache<T>(preferenceKey: string, key: string, value: T): void {
-  try {
-    let entries: Record<string, CacheRecord<T>> = {};
-    const raw = String(getPrefs().getString(preferenceKey, "") || "").trim();
-    if (raw) {
-      try {
-        const parsed = JSON.parse(raw) as CacheStore<T>;
-        if (parsed?.entries && typeof parsed.entries === "object") entries = parsed.entries;
-      } catch {}
-    }
-    entries[key] = { cachedAt: Date.now(), value };
-    const newestEntries = Object.fromEntries(
-      Object.entries(entries)
-        .sort((left, right) => Number(right[1]?.cachedAt || 0) - Number(left[1]?.cachedAt || 0))
-        .slice(0, 12)
-    );
-    const store: CacheStore<T> = { version: 1, entries: newestEntries };
-    getPrefs().edit().putString(preferenceKey, JSON.stringify(store)).apply();
-  } catch {}
+function writeCache(category: string, key: string, value: unknown): void {
+  const cache = caches.get(category) ?? new Map<string, CacheRecord>();
+  cache.delete(key);
+  cache.set(key, { cachedAt: Date.now(), value });
+  if (cache.size > 12) cache.delete(cache.keys().next().value!);
+  caches.set(category, cache);
 }
 
 function manualLocationCacheKey(settings: EnvironmentInjectionSettings): string {
@@ -423,71 +400,38 @@ export function containsEnvironmentAttachment(input: string): boolean {
   return input.includes(`id="${ATTACHMENT_ID_PREFIX}`) || input.includes(`filename="${ATTACHMENT_FILE_PREFIX}`);
 }
 
+const pad = (n: number) => String(n).padStart(2, "0");
+const dateText = (d: Date) => `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+const timeText = (d: Date) => `${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
 function formatTimestamp(timestampMs: number): string {
-  const SimpleDateFormat = Java.type("java.text.SimpleDateFormat");
-  const DateClass = Java.type("java.util.Date");
-  const LocaleClass = Java.type("java.util.Locale");
-  return new SimpleDateFormat("yyyy-MM-dd HH:mm:ss", LocaleClass.getDefault())
-    .format(new DateClass(timestampMs));
+  const date = new Date(timestampMs);
+  return `${dateText(date)} ${timeText(date)}`;
+}
+function buildTimeBlock(now: Date): string {
+  const offset = -now.getTimezoneOffset();
+  const minutes = Math.abs(offset);
+  const zone = `UTC${offset < 0 ? "-" : "+"}${pad(Math.floor(minutes / 60))}:${pad(minutes % 60)}`;
+  return ["【当前时间】", timeText(now), `时区: ${zone}`].join("\n");
+}
+function buildDateBlock(now: Date): string {
+  return ["【当前日期】", dateText(now), `星期: 星期${"日一二三四五六"[now.getDay()]}`].join("\n");
 }
 
-function buildTimeBlock(now: any): string {
-  const SimpleDateFormat = Java.type("java.text.SimpleDateFormat");
-  const LocaleClass = Java.type("java.util.Locale");
-  const TimeZoneClass = Java.type("java.util.TimeZone");
-  const locale = LocaleClass.getDefault();
-  return [
-    "【当前时间】",
-    new SimpleDateFormat("HH:mm:ss", locale).format(now),
-    `时区: ${TimeZoneClass.getDefault().getID()}`,
-  ].join("\n");
+type Device = Awaited<ReturnType<typeof Tools.System.getDeviceInfo>>;
+function readBatteryBlock(info: Device): string {
+  const level = info.batteryLevel;
+  if (!Number.isFinite(level) || level < 0 || level > 100 || typeof info.batteryCharging !== "boolean")
+    throw new Error("电池状态不可用");
+  const state = info.batteryCharging ? level >= 100 ? "已充满" : "充电中" : "未充电";
+  return ["【当前电量】", `电量: ${Math.round(level)}%`, `状态: ${state}`].join("\n");
 }
-
-function buildDateBlock(now: any): string {
-  const SimpleDateFormat = Java.type("java.text.SimpleDateFormat");
-  const locale = Java.type("java.util.Locale").getDefault();
-  return [
-    "【当前日期】",
-    new SimpleDateFormat("yyyy-MM-dd", locale).format(now),
-    `星期: ${new SimpleDateFormat("EEEE", locale).format(now)}`,
-  ].join("\n");
-}
-function readBatteryBlock(): string {
-  const IntentClass = Java.type("android.content.Intent");
-  const IntentFilterClass = Java.type("android.content.IntentFilter");
-  const BatteryManagerClass = Java.type("android.os.BatteryManager");
-  const context = getAppContext();
-  if (!context) throw new Error("application context unavailable");
-  const intent = context.registerReceiver(null, new IntentFilterClass(IntentClass.ACTION_BATTERY_CHANGED));
-  if (!intent) throw new Error("battery intent unavailable");
-  const level = Number(intent.getIntExtra(BatteryManagerClass.EXTRA_LEVEL, -1));
-  const scale = Number(intent.getIntExtra(BatteryManagerClass.EXTRA_SCALE, -1));
-  const status = Number(intent.getIntExtra(BatteryManagerClass.EXTRA_STATUS, -1));
-  if (level < 0 || scale <= 0) throw new Error("battery percentage unavailable");
-  const percentage = Math.round(level * 100 / scale);
-  const state = status === Number(BatteryManagerClass.BATTERY_STATUS_FULL)
-    ? "已充满"
-    : status === Number(BatteryManagerClass.BATTERY_STATUS_CHARGING) ? "充电中" : "未充电";
-  return ["【当前电量】", `电量: ${percentage}%`, `状态: ${state}`].join("\n");
-}
-
-function readDeviceBlock(customDeviceName = ""): string {
-  const Build = Java.type("android.os.Build");
-  const SettingsGlobal = Java.type("android.provider.Settings$Global");
-  const context = getAppContext();
-  const manufacturer = clean(Build.MANUFACTURER, 40);
-  const model = clean(Build.MODEL, 80);
-  let deviceName = clean(customDeviceName, 80);
-  try {
-    if (!deviceName) deviceName = clean(SettingsGlobal.getString(context.getContentResolver(), "device_name"), 80);
-  } catch {}
-  if (!deviceName) deviceName = clean([manufacturer, model].filter(Boolean).join(" "), 80) || "Android 设备";
-  return [
-    "【设备信息】",
-    `设备名称: ${deviceName}`,
-    `设备型号: ${model || "-"}`,
-    `平台: Android ${clean(Build.VERSION.RELEASE, 30)}`,
-  ].join("\n");
+function readDeviceBlock(info: Device, customDeviceName: string): string {
+  const model = clean(info.model, 80);
+  const deviceName = clean(customDeviceName, 80) || clean(info.additionalInfo?.deviceName, 80) ||
+    [clean(info.manufacturer, 40), model].filter(Boolean).join(" ") || "未知设备";
+  const version = clean(info.androidVersion, 30);
+  return ["【设备信息】", `设备名称: ${deviceName}`, `设备型号: ${model || "-"}`,
+    ...(version && info.sdkVersion > 0 ? [`平台: Android ${version}`] : [])].join("\n");
 }
 
 function errorBlock(title: string, error: unknown): string {
@@ -506,7 +450,7 @@ function ensureDeadline(deadlineMs: number): void {
 async function httpJson(url: string, deadlineMs: number, timeoutCapSeconds = 5, headers: Record<string, string> = {}): Promise<any> {
   ensureDeadline(deadlineMs);
   const timeout = Math.max(1, Math.min(timeoutCapSeconds, secondsRemaining(deadlineMs)));
-  const response = await Tools.Net.http({
+  const response = await within(Promise.resolve().then(() => Tools.Net.http({
     url,
     method: "GET",
     headers: {
@@ -517,13 +461,13 @@ async function httpJson(url: string, deadlineMs: number, timeoutCapSeconds = 5, 
     connect_timeout: timeout,
     read_timeout: timeout,
     validateStatus: false,
-  });
+  })), deadlineMs).catch(() => { throw new Error("网络请求失败或超时"); });
   const status = Number(response.statusCode);
-  if (status < 200 || status >= 300) throw new Error(`HTTP ${status}`);
+  if (!Number.isFinite(status) || status < 200 || status >= 300) throw new Error(`HTTP ${status}`);
   const body = String(response.content || "").trim();
   if (!body) throw new Error("响应为空");
   try { return JSON.parse(body); } catch (error) {
-    throw new Error(`JSON 解析失败: ${error instanceof Error ? error.message : String(error)}`);
+    throw new Error("JSON 解析失败");
   }
 }
 
@@ -612,10 +556,12 @@ async function resolveLocation(settings: EnvironmentInjectionSettings, deadlineM
 
   ensureDeadline(deadlineMs);
   const timeout = Math.max(1, Math.min(secondsRemaining(deadlineMs), settings.injectionTimeoutSeconds));
-  const raw = await Tools.System.getLocation(settings.usePreciseLocation, timeout, false);
+  const raw = await within(Promise.resolve().then(() => Tools.System.getLocation(settings.usePreciseLocation, timeout, false)), deadlineMs)
+    .catch(() => { throw new Error("设备定位失败或超时，请检查定位权限"); });
   const latitude = Number(raw?.latitude);
   const longitude = Number(raw?.longitude);
-  if (!Number.isFinite(latitude) || !Number.isFinite(longitude)) throw new Error("定位坐标不可用");
+  if (raw?.latitude == null || raw?.longitude == null || !Number.isFinite(latitude) || !Number.isFinite(longitude) ||
+      Math.abs(latitude) > 90 || Math.abs(longitude) > 180) throw new Error("定位坐标不可用");
 
   const cacheKey = automaticLocationCacheKey(settings, latitude, longitude);
   const rawSnapshot = {
@@ -771,12 +717,7 @@ function weatherBlock(weather: any, location: LocationSnapshot): string {
   ].join("\n");
 }
 
-function currentDateString(timestampMs: number): string {
-  const SimpleDateFormat = Java.type("java.text.SimpleDateFormat");
-  const DateClass = Java.type("java.util.Date");
-  const LocaleClass = Java.type("java.util.Locale");
-  return String(new SimpleDateFormat("yyyy-MM-dd", LocaleClass.getDefault()).format(new DateClass(timestampMs)));
-}
+function currentDateString(timestampMs: number): string { return dateText(new Date(timestampMs)); }
 
 function calendarBlock(calendar: CalendarContext): string {
   return [
@@ -825,15 +766,17 @@ export async function buildEnvironmentContent(
   settingsInput?: EnvironmentInjectionSettings,
   forceRefresh = false,
   activeCharacterName = "",
-  sampledAt = Date.now()
+  sampledAt = Date.now(),
+  deadline?: number
 ): Promise<string> {
-  const settings = sanitizeSettings(settingsInput || loadSettings(), 200);
-  const deadlineMs = Date.now() + settings.injectionTimeoutSeconds * 1000;
+  const settings = sanitizeSettings(settingsInput || await loadSettings(), 200);
+  // Reserve time for formatting and recording the candidate after a slow provider.
+  const deadlineMs = deadline === undefined ? Date.now() + settings.injectionTimeoutSeconds * 1000 : deadline - 350;
   const today = currentDateString(sampledAt);
   const userLabel = settings.userName || "用户";
   const characterLabel = clean(activeCharacterName, 80) || settings.characterName || "角色";
   // Use one instant for both blocks at midnight.
-  const now = settings.injectTime || settings.injectDate ? new (Java.type("java.util.Date"))(sampledAt) : null;
+  const now = new Date(sampledAt);
   const timeContent = settings.injectTime ? buildTimeBlock(now) : "";
   const dateContent = settings.injectDate ? buildDateBlock(now) : "";
   let calendarContent = "";
@@ -842,13 +785,15 @@ export async function buildEnvironmentContent(
   let batteryContent = "";
   let deviceContent = "";
 
-  if (settings.injectBattery) {
-    try { batteryContent = readBatteryBlock(); }
-    catch (error) { batteryContent = errorBlock("【当前电量】", error); }
-  }
-  if (settings.injectDevice) {
-    try { deviceContent = readDeviceBlock(settings.customDeviceName); }
-    catch (error) { deviceContent = errorBlock("【设备信息】", error); }
+  if (settings.injectBattery || settings.injectDevice) {
+    try {
+      const info = await within(Tools.System.getDeviceInfo(), Math.min(deadlineMs, Date.now() + 2000));
+      if (settings.injectDevice) deviceContent = readDeviceBlock(info, settings.customDeviceName);
+      if (settings.injectBattery) batteryContent = readBatteryBlock(info);
+    } catch (error) {
+      if (settings.injectBattery) batteryContent = errorBlock("【当前电量】", "电池状态不可用");
+      if (settings.injectDevice && !deviceContent) deviceContent = errorBlock("【设备信息】", "设备信息不可用");
+    }
   }
   let location: LocationSnapshot | null = null;
   if (settings.injectLocation || settings.injectWeather) {
@@ -893,9 +838,9 @@ export async function buildEnvironmentContent(
 export async function buildEnvironmentPreview(
   settingsInput?: EnvironmentInjectionSettings,
   forceRefresh = false,
-  activePrompt?: ToolPkg.ActivePromptSnapshot
+  activePrompt?: ActivePrompt
 ): Promise<string> {
-  const settings = resolveCharacterSettings(settingsInput || loadSettings(), activePrompt);
+  const settings = resolveCharacterSettings(settingsInput || await loadSettings(), activePrompt);
   if (!settings.masterEnabled || !matchesBoundCharacterCard(settings, activePrompt)) return "";
   const content = await buildEnvironmentContent(settings, forceRefresh, settings.characterName);
   return content && settings.persistInjectedContent ? `${SNAPSHOT_NOTE}\n${content}` : content;
@@ -910,22 +855,9 @@ function buildAttachment(content: string, snapshotId?: string): string {
 
 export type CharacterCardOption = { id: string; name: string };
 
-export async function listCharacterCards(): Promise<CharacterCardOption[]> {
-  try {
-    const result = await Tools.Chat.listCharacterCards();
-    const cards = Array.isArray(result?.cards) ? result.cards : [];
-    return cards.map((card: any) => ({
-      id: clean(card?.id, 120),
-      name: clean(card?.name, 120),
-    })).filter((card: CharacterCardOption) => card.id).sort((a: CharacterCardOption, b: CharacterCardOption) => a.name.localeCompare(b.name));
-  } catch {
-    return [];
-  }
-}
-
 export function matchesBoundCharacterCard(
   settings: EnvironmentInjectionSettings,
-  activePrompt?: ToolPkg.ActivePromptSnapshot | null
+  activePrompt?: ActivePrompt | null
 ): boolean {
   if (settings.boundCharacterCardIds.length === 0) return true;
   return Boolean(activePrompt && activePrompt.type === "character_card" && settings.boundCharacterCardIds.includes(String(activePrompt.id || "").trim()));
@@ -933,22 +865,52 @@ export function matchesBoundCharacterCard(
 
 export async function appendEnvironmentToMessage(
   messageText: string,
-  activePrompt?: ToolPkg.ActivePromptSnapshot | null,
+  activePrompt?: ActivePrompt | null,
   settingsSnapshot?: EnvironmentInjectionSettings,
-  persistentChatId?: string
+  persistentChatId?: string,
+  deadline?: number
 ): Promise<string | null> {
   const input = String(messageText || "");
-  const settings = resolveCharacterSettings(settingsSnapshot || loadSettings(), activePrompt);
+  const settings = resolveCharacterSettings(settingsSnapshot || await loadSettings(), activePrompt);
   if (!settings.masterEnabled || !matchesBoundCharacterCard(settings, activePrompt) || !input.trim() || containsEnvironmentAttachment(input)) return null;
   const activeCharacterName = activePrompt?.type === "character_card" ? clean(activePrompt.name, 80) : "";
   const sampledAt = Date.now();
-  const content = await buildEnvironmentContent(settings, false, activeCharacterName, sampledAt);
+  const content = await buildEnvironmentContent(settings, false, activeCharacterName, sampledAt, deadline);
   if (!content.trim()) return null;
-  let tag: string | null;
-  if (persistentChatId && typeof ToolPkg.registerChatMessageHook === "function") {
+  // Build the whole attachment locally, before waiting on any index operation.
+  // Only an explicit match can suppress it; missing/invalid statuses never become text.
+  const persist = !!persistentChatId && typeof ToolPkg.registerChatMessageHook === "function";
+  const body = persist ? `${SNAPSHOT_NOTE}\n${content}` : content;
+  let id = "";
+  if (persist) {
+    try {
+      const token = CryptoJS.binary.randomHex(16);
+      if (typeof token === "string" && /^[a-f0-9]{32}$/i.test(token)) id = SNAPSHOT_PREFIX + token;
+    } catch { /* no token: ordinary attachment, no comparison baseline */ }
+    if (!id) console.warn("environment: snapshot id unavailable; sending full attachment");
+  }
+  const tag = buildAttachment(body, id);
+  if (typeof tag !== "string" || !tag.startsWith(`<attachment id="${ATTACHMENT_ID_PREFIX}`) || !tag.endsWith("</attachment>")) {
+    console.warn("environment: invalid attachment; input unchanged");
+    return null;
+  }
+  if (persistentChatId && id) {
     const scope = JSON.stringify([activePrompt?.type || "", activePrompt?.id || ""]);
-    try { tag = prepareSnapshot(getPrefs(), persistentChatId, scope, content, sampledAt, currentDateString(sampledAt), buildAttachment); }
-    catch { tag = buildAttachment(content); } // Missing comparison facilities must not suppress an update.
-  } else { tag = buildAttachment(content); }
-  return tag === null ? null : `${input.replace(/\s+$/, "")} ${tag}`.trim();
+    const trace = new SnapshotTrace();
+    try {
+      // Reserve time for the already built attachment if the index stalls.
+      const cutoff = Math.min((deadline ?? Infinity) - 50, Date.now() + 2000);
+      const decision = await within(prepareSnapshot(persistentChatId, scope, content, sampledAt,
+        currentDateString(sampledAt), id, tag, trace), cutoff);
+      if (decision === "unchanged") {
+        console.verbose?.(3, "environment: snapshot unchanged");
+        return null;
+      }
+      if (decision === "pending") console.verbose?.(3, "environment: snapshot pending");
+      else console.warn("environment: invalid snapshot status; sending full attachment");
+    } catch (error) {
+      console.warn(`environment: snapshot index unavailable; ${trace.failure(error)}; sending full attachment`);
+    }
+  }
+  return `${input}${/\s$/.test(input) ? "" : " "}${tag}`;
 }
