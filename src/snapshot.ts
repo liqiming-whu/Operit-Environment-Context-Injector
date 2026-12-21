@@ -178,7 +178,10 @@ export async function prepareSnapshot(chat: string, scope: string, content: stri
   trace.beginTransaction("prepare");
   const decision = await transactEnvironmentSnapshot(chat, trace, entry => {
     const { confirmed, pending } = entry;
-    if (validConfirmed(confirmed) && same(state, confirmed)) return "unchanged";
+    // A newer pending change may land before this message. Older tokens can
+    // still receive receipts, but a cancelled send must not block dedup forever.
+    if (validConfirmed(confirmed) && same(state, confirmed) &&
+        !pending.some(c => c.sequence > confirmed.sequence && !same(state, c))) return "unchanged";
     const sequence = 1 + Math.max(validConfirmed(confirmed) ? confirmed.sequence : 0, ...pending.map(x => x.sequence));
     pending.push({ ...state, id, tagHash, sequence });
     entry.pending = pending.slice(-MAX_PENDING);

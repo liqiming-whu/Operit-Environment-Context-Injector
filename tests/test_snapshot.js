@@ -189,6 +189,39 @@ const snap = s => { assert.equal(typeof s,'string'); assert.match(s,/【环境�
     PluginConfig.use = originalUse; api.MD5 = md5; writingFails = false;
     console.warn = warn; console.verbose = verbose; saved.delete('snapshots.entries');
   }
+  // Synthetic A -> B -> A. The first return to A may itself be cancelled.
+  const race = 'snapshot-race';
+  const atLevel = async value => { level = value; return send(race); };
+  const confirm = (text, offset) => receipt(text, race, 'user', now + offset);
+  await confirm(snap(await atLevel(80)), 0);
+  assert.equal(await atLevel(80), null);
+  const pendingB = snap(await atLevel(70));
+  const backA = await atLevel(80);
+  assert.ok(backA, 'A must be injected while B awaits persistence');
+  snap(backA);
+  const retryA = snap(await atLevel(80)); // B still matters behind an unconfirmed A
+  assert.notEqual(backA, retryA);
+  await confirm(pendingB, 1);
+  await confirm(retryA, 2);
+  await confirm(retryA, 2);
+  assert.equal(await atLevel(80), null);
+
+  // A cancelled B must stop forcing injection after a newer A is confirmed.
+  const lateB = snap(await atLevel(70));
+  const latestA = snap(await atLevel(80));
+  await confirm(latestA, 4);
+  assert.equal(await atLevel(80), null);
+  await confirm(lateB, 3);
+  assert.equal(await atLevel(80), null);
+  // Keep older tokens eligible if the host actually persists them later.
+  const slowB = snap(await atLevel(70));
+  await confirm(snap(await atLevel(80)), 5);
+  await confirm(slowB, 6);
+  assert.equal(await atLevel(70), null);
+  await confirm(snap(await atLevel(80)), 7);
+  assert.equal(await atLevel(80), null);
+  console.log('SNAPSHOT_ABA_CANCEL_RETRY_RECEIPT_ORDER_PASS');
+
   const first = snap(await send());
   const retry = snap(await send()); // same millisecond, no receipt (cancelled)
   assert.notEqual(first,retry);
