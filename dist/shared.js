@@ -3,9 +3,11 @@ Object.defineProperty(exports, "__esModule", { value: true });
 exports.DEFAULT_SETTINGS = exports.DEFAULT_CHARACTER_PROFILE = void 0;
 exports.createAnniversaryId = createAnniversaryId;
 exports.normalizeCharacterProfile = normalizeCharacterProfile;
+exports.isSettingsSnapshot = isSettingsSnapshot;
 exports.loadSettings = loadSettings;
 exports.saveSettings = saveSettings;
 exports.toggleInjection = toggleInjection;
+exports.setEnvironmentBinding = setEnvironmentBinding;
 exports.saveCharacterProfile = saveCharacterProfile;
 exports.importLegacyCharacter = importLegacyCharacter;
 exports.movePublicAnniversary = movePublicAnniversary;
@@ -199,9 +201,29 @@ function sanitizeSettings(input, anniversaryLimit = 100) {
     };
 }
 const serialized = (0, host_1.serialQueue)();
-const openSettings = () => PluginConfig.use("environment", { settings: "", preV3: "" });
+// Only a genuinely absent key should receive first-run defaults. An explicit
+// empty value, an array or a malformed bridge result is not a usable form.
+const initialSettings = JSON.stringify(exports.DEFAULT_SETTINGS);
+const openSettings = () => (0, host_1.within)(PluginConfig.use("environment", { settings: initialSettings, preV3: "" }), Date.now() + 2000);
+function record(value) {
+    return !!value && typeof value === "object" && !Array.isArray(value);
+}
+function isSettingsSnapshot(value) {
+    return record(value) && value.schemaVersion === 3 && record(value.characterProfiles) &&
+        Object.values(value.characterProfiles).every(record) &&
+        (value.pendingLegacyCharacter == null || record(value.pendingLegacyCharacter)) &&
+        Array.isArray(value.boundCharacterCardIds) && Array.isArray(value.anniversaries) &&
+        Object.entries(exports.DEFAULT_SETTINGS).every(([key, sample]) => key === "pendingLegacyCharacter" || typeof value[key] === typeof sample);
+}
 function decode(raw) {
-    return sanitizeSettings(raw ? JSON.parse(raw) : exports.DEFAULT_SETTINGS);
+    if (typeof raw !== "string" || !raw.trim())
+        throw new Error("设置为空，请重试");
+    const data = JSON.parse(raw);
+    if (!record(data) || !Object.keys(exports.DEFAULT_SETTINGS).some(k => k !== "schemaVersion" && k in data) ||
+        (data.schemaVersion !== undefined && ![1, 2, 3].includes(Number(data.schemaVersion))) ||
+        (Number(data.schemaVersion) === 3 && !isSettingsSnapshot(data)))
+        throw new Error("设置格式无效，请重试");
+    return sanitizeSettings(data);
 }
 function loadSettings() {
     return serialized(async () => decode((await openSettings()).settings));
@@ -228,17 +250,77 @@ function changeSettings(change) {
         return next;
     });
 }
-function saveSettings(patch) {
-    return changeSettings(() => patch);
+function checkEventDates(events, existing = []) {
+    if (!events)
+        return;
+    if (events.length > 100)
+        throw new Error("纪念日已达 100 条上限");
+    // Old installs accepted impossible calendar dates. Allow users to fix or
+    // remove them one row at a time, but never introduce another bad row.
+    const retained = existing.slice();
+    for (const event of events) {
+        if (!event?.date || (0, wellbeing_1.validCalendarDate)(event.date))
+            continue;
+        const index = retained.findIndex(e => e.id === event.id && e.name === event.name && e.date === event.date && e.type === event.type);
+        if (index < 0)
+            throw new Error("纪念日日期不存在");
+        retained.splice(index, 1);
+    }
+}
+// Compare only submitted fields, in the same queue turn as the write. Two
+// settings surfaces can edit unrelated fields without invalidating each other.
+function saveSettings(patch, expected = {}) {
+    return changeSettings(current => {
+        checkEventDates(patch.anniversaries, current.anniversaries);
+        for (const key of ["userBirthday", "userCycleStartDate", "userPregnancyStartDate"]) {
+            const date = normalizeDateInput(patch[key]);
+            if (date && date !== current[key] && !(0, wellbeing_1.validCalendarDate)(date, key !== "userBirthday"))
+                throw new Error("日期不存在");
+        }
+        for (const key of Object.keys(expected)) {
+            const prior = key === "anniversaries" ? sanitizeAnniversaries(expected[key]) : expected[key];
+            if (JSON.stringify(current[key]) !== JSON.stringify(prior) &&
+                JSON.stringify(current[key]) !== JSON.stringify(patch[key])) {
+                throw new Error("设置已在其他页面更改，请重新打开设置页后再编辑。");
+            }
+        }
+        return patch;
+    });
 }
 function toggleInjection() {
     return changeSettings(current => ({ masterEnabled: !current.masterEnabled }));
 }
-function saveCharacterProfile(id, profile) {
+// Each checkbox expresses an intent, not a replacement list from the UI.
+function setEnvironmentBinding(cardId, checked) {
+    return changeSettings(current => {
+        if (cardId === null)
+            return { boundCharacterCardIds: [] };
+        if (!cardId || cardId !== cardId.trim())
+            throw new Error("无效的角色卡 ID");
+        const ids = new Set(current.boundCharacterCardIds);
+        if (checked)
+            ids.add(cardId);
+        else
+            ids.delete(cardId);
+        if (ids.size > 100)
+            throw new Error("最多可绑定 100 张角色卡");
+        return { boundCharacterCardIds: Array.from(ids) };
+    });
+}
+function saveCharacterProfile(id, profile, expected) {
     return changeSettings(settings => {
         if (!id || id !== id.trim())
             throw new Error("无效的角色卡 ID");
         const profiles = normalizeProfiles(settings.characterProfiles);
+        if (expected !== undefined && JSON.stringify(profiles[id] ?? null) !== JSON.stringify(expected && normalizeCharacterProfile(expected))) {
+            throw new Error("角色档案已变化，请重新读取后编辑");
+        }
+        checkEventDates(profile?.anniversaries);
+        for (const key of ["birthday", "cycleStartDate", "pregnancyStartDate"]) {
+            const date = profile?.[key]?.trim();
+            if (date && !(0, wellbeing_1.validCalendarDate)(date, key !== "birthday"))
+                throw new Error("角色日期不存在");
+        }
         if (profile === null)
             delete profiles[id];
         else
@@ -263,13 +345,15 @@ function movePublicAnniversary(id, index, expected) {
     return changeSettings(settings => {
         if (!id || id !== id.trim())
             throw new Error("请先选择目标角色卡");
-        if (!Number.isInteger(index) || index < 0 || JSON.stringify(settings.anniversaries[index]) !== JSON.stringify(expected))
+        if (!Number.isInteger(index) || index < 0 || !settings.anniversaries[index] ||
+            JSON.stringify(settings.anniversaries[index]) !== JSON.stringify(sanitizeAnniversaries([expected])[0]))
             throw new Error("公共纪念日已变化，请重新加载后操作");
         const profiles = normalizeProfiles(settings.characterProfiles);
         const profile = normalizeCharacterProfile(Object.prototype.hasOwnProperty.call(profiles, id) ? profiles[id] : undefined);
         if (profile.anniversaries.length >= 100)
             throw new Error("本角色纪念日已达 100 条上限");
-        profile.anniversaries.push({ ...expected, id: createAnniversaryId(profile.anniversaries) });
+        checkEventDates([expected]);
+        profile.anniversaries.push({ ...settings.anniversaries[index], id: createAnniversaryId(profile.anniversaries) });
         profiles[id] = profile;
         return { characterProfiles: profiles, anniversaries: settings.anniversaries.filter((_, i) => i !== index) };
     });
@@ -785,8 +869,10 @@ async function appendEnvironmentToMessage(messageText, activePrompt, settingsSna
                 id = snapshot_1.SNAPSHOT_PREFIX + token;
         }
         catch { /* no token: ordinary attachment, no comparison baseline */ }
-        if (!id)
+        if (!id) {
+            (0, snapshot_1.invalidateSnapshot)(persistentChatId, "");
             console.warn("environment: snapshot id unavailable; sending full attachment");
+        }
     }
     const tag = buildAttachment(body, id);
     if (typeof tag !== "string" || !tag.startsWith(`<attachment id="${ATTACHMENT_ID_PREFIX}`) || !tag.endsWith("</attachment>")) {
@@ -806,10 +892,13 @@ async function appendEnvironmentToMessage(messageText, activePrompt, settingsSna
             }
             if (decision === "pending")
                 console.verbose?.(3, "environment: snapshot pending");
-            else
+            else {
+                (0, snapshot_1.invalidateSnapshot)(persistentChatId, id);
                 console.warn("environment: invalid snapshot status; sending full attachment");
+            }
         }
         catch (error) {
+            (0, snapshot_1.invalidateSnapshot)(persistentChatId, id);
             console.warn(`environment: snapshot index unavailable; ${trace.failure(error)}; sending full attachment`);
         }
     }

@@ -1,6 +1,7 @@
 "use strict";
 Object.defineProperty(exports, "__esModule", { value: true });
 exports.SnapshotTrace = exports.SNAPSHOT_NOTE = exports.SNAPSHOT_TIME_RULE = exports.SNAPSHOT_PREFIX = void 0;
+exports.invalidateSnapshot = invalidateSnapshot;
 exports.prepareSnapshot = prepareSnapshot;
 exports.acknowledgeSnapshot = acknowledgeSnapshot;
 const host_1 = require("./host");
@@ -70,6 +71,16 @@ function hash(text, part, trace) {
         throw new Error("invalid comparison digest");
     return digest;
 }
+// A fallback attachment may be persisted even if indexing it failed. Never
+// deduplicate against the preceding baseline. The marker is per chat; identity
+// protects a newer failure while a previous transaction is awaiting flush.
+const uncertain = new Map();
+function invalidateSnapshot(chat, id) {
+    uncertain.delete(chat);
+    uncertain.set(chat, { id });
+    if (uncertain.size > 128)
+        uncertain.delete(uncertain.keys().next().value);
+}
 // beta.3 diagnostic: exercise the former dispatch path once with no data or
 // I/O. Never wait on the probe to send a message or commit a receipt.
 const probeQueue = (0, host_1.serialQueue)();
@@ -94,7 +105,7 @@ async function probeDispatch() {
 let tail;
 // Keep a bounded list, not dynamic property names derived from chat IDs. Commit a
 // receipt and consume its pending token in a single top-level config assignment.
-const transactEnvironmentSnapshot = async (chat, trace, action) => {
+const transactEnvironmentSnapshot = async (chat, token, trace, action) => {
     trace.enterTransaction();
     const previous = tail;
     let release;
@@ -113,9 +124,22 @@ const transactEnvironmentSnapshot = async (chat, trace, action) => {
             pending: Array.isArray(old?.pending) ? old.pending.slice(-MAX_PENDING).filter(validCandidate) : [] };
         if (validConfirmed(old?.confirmed))
             entry.confirmed = old.confirmed;
+        const barrier = uncertain.get(chat);
+        const hadIndex = !!entry.confirmed || entry.pending.length > 0;
+        if (barrier) {
+            // A delayed transaction for the fallback itself can still be confirmed.
+            // All pre-failure tokens must stop being eligible as baselines.
+            delete entry.confirmed;
+            entry.pending = entry.pending.filter(c => c.id === barrier.id);
+        }
         trace.stage = "compare";
-        const result = action(entry);
-        if (result === "pending" || result === "confirmed") {
+        let result = action(entry);
+        if (barrier && hadIndex && result === "ignored" && !entry.pending.length) {
+            // Receipt for an unindexed fallback: durably discard the stale baseline
+            // now, even if the app restarts before the next send.
+            result = "invalidated";
+        }
+        if (result === "pending" || result === "confirmed" || result === "invalidated") {
             trace.stage = "config.assign";
             config.entries = [entry, ...all.filter(e => e && e.chat !== chat).slice(0, 127)];
             trace.stage = "config.flush";
@@ -131,16 +155,27 @@ const transactEnvironmentSnapshot = async (chat, trace, action) => {
             // Check proxy visibility only. This is not a separate read from disk.
             trace.stage = "config.verify";
             const first = config.entries?.[0];
-            if (first?.chat !== chat || (result === "confirmed"
-                ? first.confirmed?.id !== entry.confirmed?.id
-                : first.pending?.[entry.pending.length - 1]?.id !== entry.pending[entry.pending.length - 1].id)) {
+            if (first?.chat !== chat || (result === "invalidated" ? !!first.confirmed || first.pending?.length !== 0
+                : result === "confirmed"
+                    ? first.confirmed?.id !== entry.confirmed?.id
+                    : first.pending?.[entry.pending.length - 1]?.id !== entry.pending[entry.pending.length - 1].id)) {
                 throw new Error("snapshot assignment not visible");
             }
+            // A pending replacement has no confirmed state on disk. Until its own
+            // receipt, all subsequent prepares will therefore keep sending in full.
+            if (barrier && uncertain.get(chat) === barrier)
+                uncertain.delete(chat);
         }
         if (result !== "ignored")
             trace.stage = "result";
         trace.completeTransaction(result);
         return result;
+    }
+    catch (error) {
+        // Close the race with the next waiter before releasing the transaction.
+        if (!uncertain.has(chat))
+            invalidateSnapshot(chat, token);
+        throw error;
     }
     finally {
         if (tail === current)
@@ -189,7 +224,7 @@ async function prepareSnapshot(chat, scope, content, at, day, id, tag, trace = n
     const state = describe(content, scope, at, day, trace);
     const tagHash = hash(tag, "tag", trace);
     trace.beginTransaction("prepare");
-    const decision = await transactEnvironmentSnapshot(chat, trace, entry => {
+    const decision = await transactEnvironmentSnapshot(chat, id, trace, entry => {
         const { confirmed, pending } = entry;
         // A newer pending change may land before this message. Older tokens can
         // still receive receipts, but a cancelled send must not block dedup forever.
@@ -219,7 +254,7 @@ async function acknowledgeSnapshot(chat, message, messageAt, trace = new Snapsho
     const tag = message.slice(start, end + '</attachment>'.length);
     const id = tag.slice('<attachment id="'.length, tag.indexOf('"', '<attachment id="'.length));
     trace.beginTransaction("receipt");
-    const result = await transactEnvironmentSnapshot(chat, trace, entry => {
+    const result = await transactEnvironmentSnapshot(chat, id, trace, entry => {
         const previous = entry.confirmed;
         if (previous?.id === id) {
             trace.stage = "receipt.duplicate";
@@ -244,7 +279,7 @@ async function acknowledgeSnapshot(chat, message, messageAt, trace = new Snapsho
         return "confirmed";
     });
     trace.verifyReturn(result);
-    if (result !== "confirmed" && result !== "ignored")
+    if (result !== "confirmed" && result !== "ignored" && result !== "invalidated")
         throw new Error("snapshot receipt status unavailable");
     return result === "confirmed";
 }

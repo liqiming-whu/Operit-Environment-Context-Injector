@@ -1,6 +1,6 @@
 'use strict';
 const assert = require('node:assert/strict');
-const { stored, bind, bindings, requests, device, callDependency } = require('./host');
+const { screenContext, stored, bind, bindings, requests, device, callDependency } = require('./host');
 const hooks = {};
 const registrations = {};
 global.ToolPkg = {
@@ -99,4 +99,95 @@ const assertEnvironmentOnly = text => {
   await menu('toggle');
   assert.equal((await menu('create'))[0].isChecked, false);
   console.log('OPERIT2_DEPENDENCY_ISOLATION_MENU_HOST_ATTACHMENT_PASS');
+  await testSettingsReadGuard();
 })().catch(e => { console.error(e); process.exitCode = 1; });
+
+async function testSettingsReadGuard() {
+  const saved = await shared.saveSettings({
+    userBirthday: '06-21', userCycleStartDate: '2026-02-10', userPregnancyStartDate: '2026-03-12',
+    userCycleLength: 31, userPeriodDuration: 6, locationMode: 'manual', manualAddress: '测试地点',
+    boundCharacterCardIds: ['card-a', 'card-b'], characterProfiles: { 'card-a': { birthday: '10-11' } },
+  });
+  const original = stored.get('environment.settings');
+  const ctx = screenContext();
+  const render = () => hooks.screen(ctx);
+  const flatten = node => [node, ...node.children.flatMap(flatten)];
+  const actions = ['更新注入预览', '手动测试'];
+  const retry = '重试读取设置';
+  const button = (tree, text) => flatten(tree).find(n => n.type === 'Button' && n.props.text === text).props;
+  const { use, flush } = PluginConfig;
+  const bridge = global.withContext;
+  let rejectRead, calls = 0, flushes = 0;
+  const modes = [];
+  // Delay only the first read across the bridge. All writes would still succeed.
+  global.withContext = (kind, env, fn) => {
+    if (++calls === 1) return new Promise((_, reject) => { rejectRead = reject; });
+    if ('force' in env) modes.push(env.force);
+    return bridge(kind, env, fn);
+  };
+  PluginConfig.flush = config => { flushes++; return flush(config); };
+  const assertLocked = async (tree, failed) => {
+    const nodes = flatten(tree);
+    assert(!nodes.some(n => ['TextField', 'Switch', 'RadioButton', 'Checkbox'].includes(n.type)));
+    assert.deepEqual(nodes.filter(n => n.type === 'Button' && n.props.enabled !== false)
+      .map(n => n.props.text), failed ? [retry] : []);
+    for (const label of actions) {
+      const action = button(tree, label);
+      assert.equal(action.enabled, false);
+      const before = calls;
+      await action.onClick(); // Force dispatch despite disabled UI, including stale callbacks.
+      assert.equal(calls, before, `${label} must not call the main runtime`);
+      assert.equal(flushes, 0);
+      assert.equal(stored.get('environment.settings'), original);
+    }
+  };
+  try {
+    const initial = render();
+    assert.equal(calls, 0);
+    const loading = initial.props.onLoad();
+    await initial.props.onLoad();
+    assert.equal(calls, 1);
+    await assertLocked(initial, false);
+    await assertLocked(render(), false);
+    rejectRead(new Error('mock bridge error'));
+    await loading;
+    const failed = render();
+    assert.match(JSON.stringify(failed), /设置读取失败/);
+    await assertLocked(failed, true);
+
+    // Also fail one actual storage read, then allow normal I/O before any clicks.
+    PluginConfig.use = async () => { PluginConfig.use = use; throw new Error('mock storage error'); };
+    await button(failed, retry).onClick();
+    await assertLocked(render(), true);
+    const reload = button(render(), retry).onClick;
+    const pending = reload();
+    const retrying = render();
+    await Promise.all([pending, reload()]);
+    assert.equal(calls, 4, 'only three reads and one character list request');
+    // Dispatch events queued by the old renders even after a successful load.
+    await assertLocked(retrying, false);
+    await assertLocked(failed, true);
+    const ready = render();
+    assert.doesNotMatch(JSON.stringify(ready), /设置读取失败|重试读取设置/);
+    for (const [label, expected] of [['用户生日', saved.userBirthday], ['手动地址', saved.manualAddress],
+      ['任意一次已知经期起始日期（留空不注入）', saved.userCycleStartDate], ['怀孕时间', saved.userPregnancyStartDate]]) {
+      assert.equal(flatten(ready).find(n => n.props.label === label).props.value, expected);
+    }
+    for (const label of actions) {
+      const action = button(render(), label);
+      assert.equal(action.enabled, true);
+      await action.onClick();
+      assert.equal(stored.get('environment.settings'), original);
+    }
+    assert.deepEqual(modes, [false, true]);
+    assert.equal(flushes, 0, 'clean previews never save a stale form');
+    flatten(render()).find(n => n.props.label === '用户生日').props.onValueChange('08-17');
+    await button(render(), actions[0]).onClick();
+    assert.equal(flushes, 1);
+    assert.equal(JSON.parse(stored.get('environment.settings')).userBirthday, '08-17');
+    console.log('SETTINGS_LOADING_FAILURE_ZERO_WRITES_RETRY_PASS');
+  } finally {
+    global.withContext = bridge;
+    Object.assign(PluginConfig, { use, flush });
+  }
+}

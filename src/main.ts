@@ -1,6 +1,6 @@
 import { acknowledgeSnapshot, SNAPSHOT_PREFIX, SnapshotTrace } from "./snapshot";
 import toolboxUI from "./ui/index.ui.js";
-import { appendEnvironmentToMessage, containsEnvironmentAttachment, loadSettings, saveSettings,
+import { appendEnvironmentToMessage, containsEnvironmentAttachment, loadSettings, saveSettings, setEnvironmentBinding,
   toggleInjection, saveCharacterProfile, importLegacyCharacter, movePublicAnniversary, buildEnvironmentPreview,
   type ActivePrompt } from "./shared";
 import { readChatRole, listCharacterCards, within } from "./host";
@@ -15,7 +15,7 @@ const SETTINGS_TITLE = {
 export async function previewRole(force: boolean, role: ActivePrompt | null) {
   return { content: await buildEnvironmentPreview(await loadSettings(), force, role ?? undefined) };
 }
-RuntimeContext.register({ loadSettings, saveSettings, saveCharacterProfile, importLegacyCharacter,
+RuntimeContext.register({ loadSettings, saveSettings, setEnvironmentBinding, saveCharacterProfile, importLegacyCharacter,
   movePublicAnniversary, listCharacterCards, previewRole });
 
 export function registerToolPkg(): boolean {

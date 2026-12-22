@@ -222,6 +222,36 @@ const snap = s => { assert.equal(typeof s,'string'); assert.match(s,/【环境�
   assert.equal(await atLevel(80), null);
   console.log('SNAPSHOT_ABA_CANCEL_RETRY_RECEIPT_ORDER_PASS');
 
+  // An unindexed fallback can still land in history. Persist invalidation on
+  // receipt; do not let an old A or a delayed pre-failure token suppress new A.
+  const recovery = 'snapshot-recovery';
+  level = 80;
+  await receipt(snap(await send(recovery)), recovery);
+  level = 60;
+  const preFailure = snap(await send(recovery));
+  level = 70;
+  writingFails = true;
+  const fallbackB = snap(await send(recovery));
+  writingFails = false;
+  await receipt(fallbackB, recovery, 'user', now + 1);
+  shared = reload();
+  await receipt(preFailure, recovery, 'user', now);
+  level = 80;
+  snap(await send(recovery));
+  const recovered = snap(await send(recovery));
+  await receipt(recovered, recovery, 'user', now + 2);
+  assert.equal(await send(recovery), null);
+  assert.equal(await send(race), null, 'other chats remain deduplicated');
+  level = 70;
+  writingFails = true;
+  snap(await send(recovery)); // No callback: force the next candidate anyway.
+  writingFails = false;
+  level = 80;
+  const newA = snap(await send(recovery));
+  await receipt(newA, recovery, 'user', now + 3);
+  assert.equal(await send(recovery), null);
+  console.log('SNAPSHOT_FAILED_PREPARE_REBASE_AND_RESTART_PASS');
+
   const first = snap(await send());
   const retry = snap(await send()); // same millisecond, no receipt (cancelled)
   assert.notEqual(first,retry);

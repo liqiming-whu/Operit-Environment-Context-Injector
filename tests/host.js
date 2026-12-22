@@ -54,6 +54,21 @@ async function callDependency(id, method, payload) {
   assert(bindings.has(payload.chatId));
   return bindings.get(payload.chatId);
 }
+// One instance per settings page. Keep keyed state and live refs across renders.
+function screenContext(states = new Map()) {
+  const UI = new Proxy({}, { get: (_, type) => (props = {}, children = []) => ({ type, props, children }) });
+  return {
+    UI,
+    useState(key, initial) {
+      if (!states.has(key)) states.set(key, initial);
+      return [states.get(key), value => states.set(key, value)];
+    },
+    useRef(key, initial) {
+      if (!states.has(key)) states.set(key, { current: initial });
+      return states.get(key);
+    },
+  };
+}
 const device = { model: 'V2505A', manufacturer: 'vivo', androidVersion: '16', sdkVersion: 36,
   batteryLevel: 80, batteryCharging: false, additionalInfo: { deviceName: 'V2505A' } };
-module.exports = { stored, io, bind, bindings, requests, device, callDependency };
+module.exports = { screenContext, stored, io, bind, bindings, requests, device, callDependency };

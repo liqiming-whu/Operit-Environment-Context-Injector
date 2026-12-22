@@ -12,6 +12,12 @@ function parseDate(value: unknown): Date | null {
   return date;
 }
 
+// A month/day may be a leap birthday. An explicit year must itself be valid.
+export function validCalendarDate(value: string, full = false): boolean {
+  const date = value.trim();
+  return parseDate(!full && /^\d{2}-\d{2}$/.test(date) ? `2000-${date}` : date) !== null;
+}
+
 function formatDate(date: Date): string {
   return `${date.getUTCFullYear()}-${String(date.getUTCMonth() + 1).padStart(2, "0")}-${String(date.getUTCDate()).padStart(2, "0")}`;
 }
@@ -115,10 +121,10 @@ export function calculatePregnancyStatus(startDate: string, todayString: string)
 }
 
 function nextOccurrence(dateInput: string, today: Date): Date | null {
-  const monthDay = String(dateInput || "").slice(-5);
-  if (!/^\d{2}-\d{2}$/.test(monthDay)) return null;
+  if (!validCalendarDate(dateInput)) return null;
+  const monthDay = dateInput.slice(-5);
   const [month, day] = monthDay.split("-").map(Number);
-  let year = today.getUTCFullYear();
+  let year = Math.max(today.getUTCFullYear(), dateInput.length === 10 ? Number(dateInput.slice(0, 4)) : 0);
   const make = (candidateYear: number): Date => {
     const lastDay = new Date(Date.UTC(candidateYear, month, 0)).getUTCDate();
     return new Date(Date.UTC(candidateYear, month - 1, Math.min(day, lastDay)));

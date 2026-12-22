@@ -1,5 +1,6 @@
 "use strict";
 Object.defineProperty(exports, "__esModule", { value: true });
+exports.validCalendarDate = validCalendarDate;
 exports.calculateCycleStatus = calculateCycleStatus;
 exports.collectCycleStatuses = collectCycleStatuses;
 exports.calculatePregnancyStatus = calculatePregnancyStatus;
@@ -13,6 +14,11 @@ function parseDate(value) {
     if (date.getUTCFullYear() !== Number(match[1]) || date.getUTCMonth() !== Number(match[2]) - 1 || date.getUTCDate() !== Number(match[3]))
         return null;
     return date;
+}
+// A month/day may be a leap birthday. An explicit year must itself be valid.
+function validCalendarDate(value, full = false) {
+    const date = value.trim();
+    return parseDate(!full && /^\d{2}-\d{2}$/.test(date) ? `2000-${date}` : date) !== null;
 }
 function formatDate(date) {
     return `${date.getUTCFullYear()}-${String(date.getUTCMonth() + 1).padStart(2, "0")}-${String(date.getUTCDate()).padStart(2, "0")}`;
@@ -100,11 +106,11 @@ function calculatePregnancyStatus(startDate, todayString) {
     return { week, trimester, dueDate: formatDate(addDays(start, 280)), statusText };
 }
 function nextOccurrence(dateInput, today) {
-    const monthDay = String(dateInput || "").slice(-5);
-    if (!/^\d{2}-\d{2}$/.test(monthDay))
+    if (!validCalendarDate(dateInput))
         return null;
+    const monthDay = dateInput.slice(-5);
     const [month, day] = monthDay.split("-").map(Number);
-    let year = today.getUTCFullYear();
+    let year = Math.max(today.getUTCFullYear(), dateInput.length === 10 ? Number(dateInput.slice(0, 4)) : 0);
     const make = (candidateYear) => {
         const lastDay = new Date(Date.UTC(candidateYear, month, 0)).getUTCDate();
         return new Date(Date.UTC(candidateYear, month - 1, Math.min(day, lastDay)));

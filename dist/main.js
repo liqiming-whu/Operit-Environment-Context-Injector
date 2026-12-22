@@ -22,7 +22,7 @@ const SETTINGS_TITLE = {
 async function previewRole(force, role) {
     return { content: await (0, shared_1.buildEnvironmentPreview)(await (0, shared_1.loadSettings)(), force, role ?? undefined) };
 }
-RuntimeContext.register({ loadSettings: shared_1.loadSettings, saveSettings: shared_1.saveSettings, saveCharacterProfile: shared_1.saveCharacterProfile, importLegacyCharacter: shared_1.importLegacyCharacter,
+RuntimeContext.register({ loadSettings: shared_1.loadSettings, saveSettings: shared_1.saveSettings, setEnvironmentBinding: shared_1.setEnvironmentBinding, saveCharacterProfile: shared_1.saveCharacterProfile, importLegacyCharacter: shared_1.importLegacyCharacter,
     movePublicAnniversary: shared_1.movePublicAnniversary, listCharacterCards: host_1.listCharacterCards, previewRole });
 function registerToolPkg() {
     ToolPkg.registerToolboxUiModule({

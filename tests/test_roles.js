@@ -1,5 +1,5 @@
 const assert = require('assert');
-const { stored, io, bind, callDependency, device } = require('./host');
+const { screenContext, stored, io, bind, callDependency, device } = require('./host');
 process.env.TZ = 'Asia/Shanghai';
 Date.now = () => new Date('2026-08-19T12:00:00+08:00').getTime();
 let failGeocoding = false;
@@ -175,10 +175,9 @@ global.ToolPkg = {
   assert.equal(registrations.navigation.length, 1);
   assert.equal(registrations.navigation[0].surface, 'main_sidebar_plugins');
   assert.equal(registrations.navigation[0].route, registrations.routes[0].route);
-  const UI = new Proxy({}, { get: (_t, type) => (props, children) => ({ type, props: props || {}, children: children || [] }) });
   await s.saveSettings({ boundCharacterCardIds: ['card-a', 'card-b'] });
   const states = new Map();
-  const ctx = { UI, useState: (k, initial) => { if (!states.has(k)) states.set(k, initial); return [states.get(k), v => states.set(k, v)]; } };
+  const ctx = screenContext(states);
   const screen = registrations.ui[0].screen;
   const render = () => screen(ctx);
   await render().props.onLoad();
@@ -190,8 +189,25 @@ global.ToolPkg = {
   };
   const edit = (label, value) => { const field = nodes(n => n.type === 'TextField' && n.props.label === label)[0]; assert(field, label); field.props.onValueChange(value); };
   const roleBirthday = '角色生日（MM-DD 或 YYYY-MM-DD，留空不注入）';
+  const roleButtons = () => nodes(n => n.type === 'Button').filter(n =>
+    ['编辑并预览','已选中','退出编辑','预览普通助手（无角色）'].includes(n.props.text));
+  assert.deepEqual(roleButtons().map(n => n.props.text), ['编辑并预览','编辑并预览','退出编辑']);
+  assert.equal(roleButtons()[2].props.enabled, false);
+  const beforeEdit = stored.get(key);
+  await click('编辑并预览');
+  assert.equal(states.get('selectedRole'), 'card-a');
+  assert.deepEqual(roleButtons().map(n => n.props.text), ['已选中','编辑并预览','退出编辑']);
+  await click('退出编辑');
+  assert.equal(states.get('selectedRole'), '');
+  assert.equal(nodes(n => n.props.label === roleBirthday).length, 0);
+  assert.equal(stored.get(key), beforeEdit, 'entering and exiting do not modify the profile or its binding');
   await choose('card-a');
   edit(roleBirthday, '10-01');
+  await click('退出编辑');
+  assert.equal(states.get('selectedRole'), 'card-a');
+  assert.equal(states.get('roleDraft').birthday, '10-01');
+  assert.match(states.get('status'), /未保存.*退出编辑/);
+  console.log('ROLE_EDIT_PREVIEW_EXIT_ORDER_DRAFT_PASS');
   await choose('card-b'); assert.equal(states.get('selectedRole'), 'card-a');
   assert(states.get('status').includes('未保存'));
   await click('保存本角色档案');
@@ -219,8 +235,9 @@ global.ToolPkg = {
   assert.equal((await s.loadSettings()).characterProfiles['card-b'].anniversaries.length, 0);
   await s.saveSettings({ pendingLegacyCharacter: s.normalizeCharacterProfile({ birthday: '02-03' }),
     anniversaries: [{ id: 'move', name: '待移入', date: '03-04', type: 'anniversary' }] });
-  states.set('initialized', false); await render().props.onLoad();
-  await click('预览普通助手（无角色）'); await choose('card-a');
+  states.clear(); // Reopen the page with the newly saved legacy data.
+  await render().props.onLoad();
+  await choose('card-a');
   await click('将旧角色资料导入所选角色');
   assert.equal((await s.loadSettings()).characterProfiles['card-a'].birthday, '02-03');
   await choose('card-b'); await click('移入所选角色');

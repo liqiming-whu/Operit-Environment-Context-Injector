@@ -1,5 +1,5 @@
 const assert = require('assert');
-const { stored, io, bind, callDependency, device } = require('./host');
+const { screenContext, stored, io, bind, callDependency, device } = require('./host');
 process.env.TZ = 'Asia/Shanghai';
 Date.now = () => new Date('2026-08-19T12:00:00+08:00').getTime();
 let failGeocoding = false;
@@ -248,14 +248,11 @@ global.ToolPkg = {
   const blocked = await main.onPromptInput({ eventName: 'before_process', eventPayload: { stage: 'before_process', processedInput: '测试', ...bind({ type: 'character_card', id: 'other', name: '其他' }) } });
   assert.equal(blocked, null);
   const states = new Map();
-  const UI = new Proxy({}, { get: (_t, type) => (props, children) => ({ type, props: props || {}, children: children || [] }) });
-  const ctx = { UI, useState: (key, initial) => { if (!states.has(key)) states.set(key, initial); return [states.get(key), value => states.set(key, value)]; } };
-  const tree = registrations.ui[0].screen(ctx);
-  let text = JSON.stringify(tree);
-  for (const label of ['自定义设备名称', '绑定角色卡', '清除角色卡限制', '用户名称', '国家/地区代码', '用户生日', '自定义纪念日', '添加纪念日', '用户经期', '怀孕时间', '下次预计月经来潮和结束日期', '按 Open-Meteo → MET Norway → wttr.in 顺序容错', 'OpenStreetMap 反向地址服务(支持简体中文，无代理可能失败)', '免密钥反向地址服务（支持繁体中文）', '基于 OpenStreetMap的反向地址服务(不支持中文)']) assert(text.includes(label), label);
-  await tree.props.onLoad();
+  const ctx = screenContext(states);
+  await registrations.ui[0].screen(ctx).props.onLoad();
   const loadedTree = registrations.ui[0].screen(ctx);
-  text = JSON.stringify(loadedTree);
+  const text = JSON.stringify(loadedTree);
+  for (const label of ['自定义设备名称', '绑定角色卡', '清除角色卡限制', '用户名称', '国家/地区代码', '用户生日', '自定义纪念日', '添加纪念日', '用户经期', '怀孕时间', '下次预计月经来潮和结束日期', '按 Open-Meteo → MET Norway → wttr.in 顺序容错']) assert(text.includes(label), label);
   for (const cardName of ['甲', '乙']) assert(text.includes(cardName), cardName);
   assert(text.includes('天气刷新间隔（分钟，5–180）'));
   assert(text.includes('定位刷新间隔（分钟，5–60）'));
@@ -359,11 +356,7 @@ global.ToolPkg = {
   let collisionNow = collisionTime;
   const anniversaryDateLabel = '已保存的纪念日日期（留空不注入）';
   const openAnniversaryUi = () => {
-    const localStates = new Map();
-    const localCtx = { UI, useState: (key, initial) => {
-      if (!localStates.has(key)) localStates.set(key, initial);
-      return [localStates.get(key), value => localStates.set(key, value)];
-    } };
+    const localCtx = screenContext();
     const draw = () => registrations.ui[0].screen(localCtx);
     const fields = label => findNodes(draw(), n => n.type === 'TextField' && n.props.label === label);
     return {
@@ -508,17 +501,20 @@ global.ToolPkg = {
   edit('用户生日', '08-22'); await buttons('保存名称、地区和生日')[0].props.onClick();
   assertFeedbackBefore('保存名称、地区和生日'); assert(states.get('status').includes('保存失败'));
   assert.equal(states.get('userBirthday'), '08-22'); assert.equal((await shared.loadSettings()).userBirthday, '');
+  edit('自定义设备名称（可选）', '测试写入失败');
   await buttons('保存设置')[1].props.onClick(); assertFeedbackBefore('保存设置', 1);
   assert(states.get('status').includes('保存失败')); io.write = realEdit;
   edit('用户生日', '');
 
   // With switches still enabled, cleared dates remain empty after reopening and emit no blocks.
-  await shared.saveSettings({ masterEnabled: true, boundCharacterCardIds: [], anniversariesEnabled: true, cycleEnabled: true, pregnancyEnabled: true,
+  await shared.saveSettings({ masterEnabled: true, locationMode: 'auto', boundCharacterCardIds: [], anniversariesEnabled: true, cycleEnabled: true, pregnancyEnabled: true,
     injectTime: false, injectDate: false, injectCalendar: false, injectWeather: false, injectLocation: false, injectBattery: false, injectDevice: false });
   await shared.saveCharacterProfile('card-a', null);
   const reopenedStates = new Map();
-  const reopenedCtx = { UI, useState: (key, initial) => { if (!reopenedStates.has(key)) reopenedStates.set(key, initial); return [reopenedStates.get(key), value => reopenedStates.set(key, value)]; } };
+  const reopenedCtx = screenContext(reopenedStates);
   await registrations.ui[0].screen(reopenedCtx).props.onLoad();
+  const autoText = JSON.stringify(registrations.ui[0].screen(reopenedCtx));
+  for (const label of ['OpenStreetMap 反向地址服务(支持简体中文，无代理可能失败)', '免密钥反向地址服务（支持繁体中文）', '基于 OpenStreetMap的反向地址服务(不支持中文)']) assert(autoText.includes(label), label);
   for (const key of ['userBirthday', 'userCycleStartDate', 'pregnancyStartDate']) assert.equal(reopenedStates.get(key), '');
   assert.equal(await testPreview((await shared.loadSettings())), '');
   assert.equal(await shared.appendEnvironmentToMessage('空日期测试', { type: 'character_card', id: 'card-a', name: '甲' }), null);
