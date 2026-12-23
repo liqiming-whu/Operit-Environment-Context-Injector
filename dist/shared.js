@@ -20,8 +20,6 @@ exports.matchesBoundCharacterCard = matchesBoundCharacterCard;
 exports.appendEnvironmentToMessage = appendEnvironmentToMessage;
 const snapshot_1 = require("./snapshot");
 const host_1 = require("./host");
-const LOCATION_CACHE_KEY = "environment_context_location_cache";
-const WEATHER_CACHE_KEY = "environment_context_weather_cache";
 const ATTACHMENT_ID_PREFIX = "environment_context_bundle_";
 const ATTACHMENT_FILE_PREFIX = "Environment:";
 const calendar_1 = require("./calendar");
@@ -247,8 +245,22 @@ function changeSettings(change) {
             config.settings = raw;
             throw error;
         }
+        // Drop the old owner even across an off → on or A → B → A between sends.
+        if (geoKey(current) !== geoKey(next))
+            geoSession = undefined;
         return next;
     });
+}
+function sameAnniversary(a, b) {
+    return !!b && a.id === b.id && a.name === b.name && a.date === b.date && a.type === b.type;
+}
+// Positions are meaningful only within the exact list rendered by the caller.
+// Compare fields in order, not just IDs (legacy IDs may repeat) or JSON key order.
+function checkPublicList(current, expected) {
+    if (!Array.isArray(expected) || current.length !== expected.length ||
+        current.some((event, index) => !sameAnniversary(event, expected[index]))) {
+        throw new Error("公共纪念日已变化，请记下草稿后重新打开设置页。");
+    }
 }
 function checkEventDates(events, existing = []) {
     if (!events)
@@ -261,7 +273,7 @@ function checkEventDates(events, existing = []) {
     for (const event of events) {
         if (!event?.date || (0, wellbeing_1.validCalendarDate)(event.date))
             continue;
-        const index = retained.findIndex(e => e.id === event.id && e.name === event.name && e.date === event.date && e.type === event.type);
+        const index = retained.findIndex(e => sameAnniversary(e, event));
         if (index < 0)
             throw new Error("纪念日日期不存在");
         retained.splice(index, 1);
@@ -278,8 +290,13 @@ function saveSettings(patch, expected = {}) {
                 throw new Error("日期不存在");
         }
         for (const key of Object.keys(expected)) {
-            const prior = key === "anniversaries" ? sanitizeAnniversaries(expected[key]) : expected[key];
-            if (JSON.stringify(current[key]) !== JSON.stringify(prior) &&
+            if (key === "anniversaries") {
+                // A repeated deletion must not report a second success just because
+                // the stored list already equals the requested result.
+                checkPublicList(current.anniversaries, expected.anniversaries);
+                continue;
+            }
+            if (JSON.stringify(current[key]) !== JSON.stringify(expected[key]) &&
                 JSON.stringify(current[key]) !== JSON.stringify(patch[key])) {
                 throw new Error("设置已在其他页面更改，请重新打开设置页后再编辑。");
             }
@@ -345,15 +362,16 @@ function movePublicAnniversary(id, index, expected) {
     return changeSettings(settings => {
         if (!id || id !== id.trim())
             throw new Error("请先选择目标角色卡");
-        if (!Number.isInteger(index) || index < 0 || !settings.anniversaries[index] ||
-            JSON.stringify(settings.anniversaries[index]) !== JSON.stringify(sanitizeAnniversaries([expected])[0]))
-            throw new Error("公共纪念日已变化，请重新加载后操作");
+        checkPublicList(settings.anniversaries, expected);
+        if (!Number.isInteger(index) || index < 0 || index >= settings.anniversaries.length)
+            throw new Error("无效的公共纪念日序号");
+        const event = settings.anniversaries[index];
         const profiles = normalizeProfiles(settings.characterProfiles);
         const profile = normalizeCharacterProfile(Object.prototype.hasOwnProperty.call(profiles, id) ? profiles[id] : undefined);
         if (profile.anniversaries.length >= 100)
             throw new Error("本角色纪念日已达 100 条上限");
-        checkEventDates([expected]);
-        profile.anniversaries.push({ ...settings.anniversaries[index], id: createAnniversaryId(profile.anniversaries) });
+        checkEventDates([event]);
+        profile.anniversaries.push({ ...event, id: createAnniversaryId(profile.anniversaries) });
         profiles[id] = profile;
         return { characterProfiles: profiles, anniversaries: settings.anniversaries.filter((_, i) => i !== index) };
     });
@@ -379,21 +397,25 @@ function resolveCharacterSettings(settingsInput, activePrompt) {
         anniversaries: [...settings.anniversaries, ...(id && profile.anniversariesEnabled ? profile.anniversaries : [])],
     };
 }
-const caches = new Map();
-function readCache(category, key, minutes) {
-    const record = caches.get(category)?.get(key);
-    if (!record)
-        return null;
-    const age = Date.now() - record.cachedAt;
-    return age >= 0 && age < minutes * 60000 ? record.value : null;
+let geoSession;
+function geoKey(s) {
+    return JSON.stringify([s.masterEnabled, s.injectLocation, s.injectWeather, s.injectionTimeoutSeconds,
+        s.locationMode === "manual" ? manualLocationCacheKey(s) : [s.usePreciseLocation, s.reverseGeocodingProvider],
+        s.injectWeather ? s.weatherProvider : null]);
 }
-function writeCache(category, key, value) {
-    const cache = caches.get(category) ?? new Map();
-    cache.delete(key);
-    cache.set(key, { cachedAt: Date.now(), value });
-    if (cache.size > 12)
-        cache.delete(cache.keys().next().value);
-    caches.set(category, cache);
+// A host request may finish after its timer (e.g. after Android resumes).
+// Never publish that response or continue the provider chain for a retired job.
+function checkGeoJob(session, deadlineMs) {
+    if (session !== geoSession)
+        throw new Error("定位设置已更新");
+    ensureDeadline(deadlineMs);
+}
+function isFresh(sample, minutes) {
+    const age = Date.now() - sample.cachedAt;
+    return age >= 0 && age < minutes * 60000;
+}
+function cached(sample, key, minutes) {
+    return sample?.key === key && isFresh(sample, minutes) ? sample.value : undefined;
 }
 function manualLocationCacheKey(settings) {
     return `manual|${settings.manualAddress.trim().toLowerCase()}`;
@@ -525,7 +547,7 @@ async function reversePhoton(latitude, longitude, deadlineMs) {
     const p = data?.features?.[0]?.properties || {};
     return addressResult("Photon", p.district || p.city || p.county, p.state, p.country, p.name);
 }
-async function reverseAddress(provider, latitude, longitude, deadlineMs) {
+async function reverseAddress(provider, latitude, longitude, deadlineMs, session) {
     const loaders = {
         nominatim: () => reverseNominatim(latitude, longitude, deadlineMs),
         bigdatacloud: () => reverseBigDataCloud(latitude, longitude, deadlineMs),
@@ -535,6 +557,7 @@ async function reverseAddress(provider, latitude, longitude, deadlineMs) {
         return { ...(await loaders[provider]()), warnings: [] };
     const warnings = [];
     for (const name of ["nominatim", "bigdatacloud", "photon"]) {
+        checkGeoJob(session, deadlineMs);
         try {
             return { ...(await loaders[name]()), warnings };
         }
@@ -544,16 +567,15 @@ async function reverseAddress(provider, latitude, longitude, deadlineMs) {
     }
     throw new Error(`所有反向地址解析服务失败: ${warnings.join("; ")}`);
 }
-async function resolveLocation(settings, deadlineMs, forceRefresh = false) {
+async function resolveLocation(settings, session, deadlineMs) {
     if (settings.locationMode === "manual") {
-        const cacheKey = manualLocationCacheKey(settings);
-        if (!forceRefresh) {
-            const cached = readCache(LOCATION_CACHE_KEY, cacheKey, settings.locationRefreshIntervalMinutes);
-            if (cached && Number.isFinite(Number(cached.latitude)) && Number.isFinite(Number(cached.longitude)))
-                return cached;
-        }
+        const key = manualLocationCacheKey(settings);
+        const hit = cached(session.location, key, settings.locationRefreshIntervalMinutes);
+        if (hit)
+            return hit;
         const location = await geocodeManual(settings.manualAddress, deadlineMs);
-        writeCache(LOCATION_CACHE_KEY, cacheKey, location);
+        checkGeoJob(session, deadlineMs);
+        session.location = { key, cachedAt: Date.now(), value: location };
         return location;
     }
     ensureDeadline(deadlineMs);
@@ -565,7 +587,13 @@ async function resolveLocation(settings, deadlineMs, forceRefresh = false) {
     if (raw?.latitude == null || raw?.longitude == null || !Number.isFinite(latitude) || !Number.isFinite(longitude) ||
         Math.abs(latitude) > 90 || Math.abs(longitude) > 180)
         throw new Error("定位坐标不可用");
-    const cacheKey = automaticLocationCacheKey(settings, latitude, longitude);
+    checkGeoJob(session, deadlineMs);
+    const key = automaticLocationCacheKey(settings, latitude, longitude);
+    // Invalidate immediately on movement, even while reverse geocoding is slow.
+    if (session.location?.key !== key) {
+        session.location = undefined;
+        session.weather = undefined;
+    }
     const rawSnapshot = {
         latitude,
         longitude,
@@ -573,12 +601,13 @@ async function resolveLocation(settings, deadlineMs, forceRefresh = false) {
         provider: clean(raw?.provider, 40) || "device",
         timestamp: Number.isFinite(Number(raw?.timestamp)) ? Number(raw.timestamp) : Date.now(),
     };
-    if (!forceRefresh) {
-        const cached = readCache(LOCATION_CACHE_KEY, cacheKey, settings.locationRefreshIntervalMinutes);
-        if (cached)
-            return { ...cached, ...rawSnapshot };
+    if (session.location && isFresh(session.location, settings.locationRefreshIntervalMinutes)) {
+        // A fresh fix must not extend the lifetime of an old address.
+        session.location.value = { ...session.location.value, ...rawSnapshot };
+        return session.location.value;
     }
-    const address = await reverseAddress(settings.reverseGeocodingProvider, latitude, longitude, deadlineMs);
+    const address = await reverseAddress(settings.reverseGeocodingProvider, latitude, longitude, deadlineMs, session);
+    checkGeoJob(session, deadlineMs);
     const location = {
         ...rawSnapshot,
         label: address.label,
@@ -588,7 +617,7 @@ async function resolveLocation(settings, deadlineMs, forceRefresh = false) {
         addressProvider: address.provider,
         addressWarnings: address.warnings,
     };
-    writeCache(LOCATION_CACHE_KEY, cacheKey, location);
+    session.location = { key, cachedAt: Date.now(), value: location };
     return location;
 }
 function locationBlock(location) {
@@ -645,13 +674,11 @@ async function fetchWttr(location, deadlineMs) {
     const condition = /[\u3400-\u9fff]/.test(localized) ? localized : WTTR_ZH[Number(c.weatherCode)] || english || localized || "未知";
     return { condition, temperature: numberOrNull(c.temp_C), feelsLike: numberOrNull(c.FeelsLikeC), humidity: numberOrNull(c.humidity), windSpeed: numberOrNull(c.windspeedKmph), windDirection: clean(c.winddir16Point, 20), source: "wttr.in" };
 }
-async function fetchWeather(provider, location, deadlineMs, refreshIntervalMinutes, forceRefresh = false) {
-    const cacheKey = weatherCacheKey(provider, location);
-    if (!forceRefresh) {
-        const cached = readCache(WEATHER_CACHE_KEY, cacheKey, refreshIntervalMinutes);
-        if (cached && typeof cached === "object")
-            return cached;
-    }
+async function fetchWeather(provider, location, deadlineMs, session, refreshIntervalMinutes) {
+    const key = weatherCacheKey(provider, location);
+    const hit = cached(session.weather, key, refreshIntervalMinutes);
+    if (hit)
+        return hit;
     const loaders = {
         "open-meteo": () => fetchOpenMeteo(location, deadlineMs),
         "met-norway": () => fetchMetNorway(location, deadlineMs),
@@ -670,7 +697,7 @@ async function fetchWeather(provider, location, deadlineMs, refreshIntervalMinut
             }
             catch (error) {
                 warnings.push(`${name}: ${clean(error instanceof Error ? error.message : error, 160)}`);
-                ensureDeadline(deadlineMs);
+                checkGeoJob(session, deadlineMs);
             }
         }
         if (!weather)
@@ -684,7 +711,7 @@ async function fetchWeather(provider, location, deadlineMs, refreshIntervalMinut
             weather = await loaders[provider]();
         }
         catch (error) {
-            ensureDeadline(deadlineMs);
+            checkGeoJob(session, deadlineMs);
             const fallback = await loaders["open-meteo"]();
             weather = {
                 ...fallback,
@@ -692,7 +719,8 @@ async function fetchWeather(provider, location, deadlineMs, refreshIntervalMinut
             };
         }
     }
-    writeCache(WEATHER_CACHE_KEY, cacheKey, weather);
+    checkGeoJob(session, deadlineMs);
+    session.weather = { key, cachedAt: Date.now(), value: weather };
     return weather;
 }
 function weatherBlock(weather, location) {
@@ -710,6 +738,88 @@ function weatherBlock(weather, location) {
         `来源: ${weather.source}`,
         ...(weather.fallback ? [`天气容错: ${weather.fallback}`] : []),
     ].join("\n");
+}
+// Freeze only what was available BEFORE this send. An address can be ready
+// while the weather request is still in flight. Each has its own expiry.
+function readyGeo(settings, session) {
+    const result = { location: "", weather: "" };
+    const fix = session.location;
+    if (!fix)
+        return result;
+    if (settings.injectLocation && isFresh(fix, settings.locationRefreshIntervalMinutes)) {
+        result.location = locationBlock(fix.value);
+    }
+    if (settings.injectWeather) {
+        const weather = cached(session.weather, weatherCacheKey(settings.weatherProvider, fix.value), settings.weatherRefreshIntervalMinutes);
+        if (weather)
+            result.weather = weatherBlock(weather, fix.value);
+    }
+    return result;
+}
+async function collectGeo(settings, session, deadlineMs) {
+    const result = { location: "", weather: "" };
+    let location;
+    try {
+        location = await resolveLocation(settings, session, deadlineMs);
+    }
+    catch (error) {
+        session.location = undefined;
+        session.weather = undefined;
+        if (settings.injectLocation)
+            result.location = errorBlock("【当前位置】", error);
+        if (settings.injectWeather)
+            result.weather = errorBlock("【当前天气】", error);
+        return { ...result, failed: "location" };
+    }
+    if (settings.injectLocation)
+        result.location = locationBlock(location);
+    if (settings.injectWeather && session === geoSession) {
+        try {
+            const weather = await fetchWeather(settings.weatherProvider, location, deadlineMs, session, settings.weatherRefreshIntervalMinutes);
+            result.weather = weatherBlock(weather, location);
+        }
+        catch (error) {
+            session.weather = undefined;
+            return { ...result, weather: errorBlock("【当前天气】", error), failed: "weather" };
+        }
+    }
+    return result;
+}
+// Like message_insert, never await a cache miss in either prompt hook. A
+// preview may join the same bounded job; a manual test takes a fresh session.
+function geoForTurn(settings, deadlineMs, force, sending) {
+    const empty = { location: "", weather: "" };
+    if (!settings.injectWeather && !settings.injectLocation)
+        return empty;
+    const key = geoKey(settings);
+    if (force || geoSession?.key !== key)
+        geoSession = { key };
+    if (geoSession.pending && Date.now() >= geoSession.pending.deadline) {
+        // The runtime may have suspended the old timer. Retire only that job.
+        geoSession = { key, location: geoSession.location, weather: geoSession.weather };
+    }
+    const session = geoSession;
+    const ready = readyGeo(settings, session);
+    // Automatic mode still samples coordinates before reusing address/weather
+    // data in each collection. The caller sees the previous completed sample.
+    if (settings.locationMode === "manual" && (!settings.injectLocation || ready.location) &&
+        (!settings.injectWeather || ready.weather))
+        return ready;
+    if (!session.pending) {
+        const task = collectGeo(settings, session, deadlineMs).finally(() => { session.pending = undefined; });
+        session.pending = { deadline: deadlineMs, task };
+        if (sending) {
+            void task.then(blocks => {
+                if (geoSession !== session)
+                    return;
+                if (blocks.failed)
+                    console.warn(`environment: background ${blocks.failed} unavailable; retry on next send`);
+                else
+                    console.verbose?.(3, "environment: background location/weather ready");
+            }).catch(() => console.warn("environment: background collection failed"));
+        }
+    }
+    return sending ? ready : session.pending.task;
 }
 function currentDateString(timestampMs) { return dateText(new Date(timestampMs)); }
 function calendarBlock(calendar) {
@@ -756,7 +866,7 @@ function wellbeingBlock(settings, today, userLabel, characterLabel) {
     }
     return lines.length ? ["【角色生理状态】", ...lines].join("\n") : "";
 }
-async function buildEnvironmentContent(settingsInput, forceRefresh = false, activeCharacterName = "", sampledAt = Date.now(), deadline) {
+async function buildEnvironmentContent(settingsInput, forceRefresh = false, activeCharacterName = "", sampledAt = Date.now(), deadline, purpose = "preview") {
     const settings = sanitizeSettings(settingsInput || await loadSettings(), 200);
     // Reserve time for formatting and recording the candidate after a slow provider.
     const deadlineMs = deadline === undefined ? Date.now() + settings.injectionTimeoutSeconds * 1000 : deadline - 350;
@@ -768,8 +878,7 @@ async function buildEnvironmentContent(settingsInput, forceRefresh = false, acti
     const timeContent = settings.injectTime ? buildTimeBlock(now) : "";
     const dateContent = settings.injectDate ? buildDateBlock(now) : "";
     let calendarContent = "";
-    let weatherContent = "";
-    let locationContent = "";
+    const geo = geoForTurn(settings, deadlineMs, forceRefresh, purpose === "send");
     let batteryContent = "";
     let deviceContent = "";
     if (settings.injectBattery || settings.injectDevice) {
@@ -787,30 +896,7 @@ async function buildEnvironmentContent(settingsInput, forceRefresh = false, acti
                 deviceContent = errorBlock("【设备信息】", "设备信息不可用");
         }
     }
-    let location = null;
-    if (settings.injectLocation || settings.injectWeather) {
-        try {
-            location = await resolveLocation(settings, deadlineMs, forceRefresh);
-        }
-        catch (error) {
-            if (settings.injectWeather)
-                weatherContent = errorBlock("【当前天气】", error);
-            if (settings.injectLocation)
-                locationContent = errorBlock("【当前位置】", error);
-        }
-    }
-    if (location) {
-        if (settings.injectWeather) {
-            try {
-                weatherContent = weatherBlock(await fetchWeather(settings.weatherProvider, location, deadlineMs, settings.weatherRefreshIntervalMinutes, forceRefresh), location);
-            }
-            catch (error) {
-                weatherContent = errorBlock("【当前天气】", error);
-            }
-        }
-        if (settings.injectLocation)
-            locationContent = locationBlock(location);
-    }
+    const { weather: weatherContent, location: locationContent } = await geo;
     if (settings.injectCalendar) {
         try {
             const calendar = await (0, calendar_1.getCalendarContext)(today, settings.countryCode, url => httpJson(url, deadlineMs, 8));
@@ -854,7 +940,7 @@ async function appendEnvironmentToMessage(messageText, activePrompt, settingsSna
         return null;
     const activeCharacterName = activePrompt?.type === "character_card" ? clean(activePrompt.name, 80) : "";
     const sampledAt = Date.now();
-    const content = await buildEnvironmentContent(settings, false, activeCharacterName, sampledAt, deadline);
+    const content = await buildEnvironmentContent(settings, false, activeCharacterName, sampledAt, deadline, "send");
     if (!content.trim())
         return null;
     // Build the whole attachment locally, before waiting on any index operation.

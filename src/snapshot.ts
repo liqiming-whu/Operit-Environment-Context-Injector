@@ -6,7 +6,7 @@ export const SNAPSHOT_PREFIX = 'environment_context_bundle_snapshot1_';
 const WINDOW_MINUTES = 15;
 const WINDOW_MS = WINDOW_MINUTES * 60_000;
 export const SNAPSHOT_TIME_RULE = `启用时间项后，每 ${WINDOW_MINUTES} 分钟取一次时间快照（按固定时段，有消息时才取）；其他环境变化可提前更新。`;
-export const SNAPSHOT_NOTE = '【环境快照】以下为当前完整状态，取代此前的环境快照。' + SNAPSHOT_TIME_RULE;
+export const SNAPSHOT_NOTE = '【环境快照】以下为本轮可用信息，取代此前的环境快照。' + SNAPSHOT_TIME_RULE;
 const BATTERY_STEP = 5;
 const MAX_PENDING = 8;
 

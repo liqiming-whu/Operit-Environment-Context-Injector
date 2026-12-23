@@ -43,8 +43,8 @@ const writeProfile = (id: string, profile: CharacterProfile | null, expected: Ch
   withContext("main", { id, profile, expected }, () => saveCharacterProfile(id, profile, expected));
 const importProfile = (id: string, name: string) =>
   withContext("main", { id, name }, () => importLegacyCharacter(id, name));
-const moveEvent = (id: string, index: number, event: AnniversarySetting) =>
-  withContext("main", { id, index, event }, () => movePublicAnniversary(id, index, event));
+const moveEvent = (id: string, index: number, expected: readonly AnniversarySetting[]) =>
+  withContext("main", { id, index, expected }, () => movePublicAnniversary(id, index, expected));
 const previewInMain = (force: boolean, role: ActivePrompt | null) =>
   withContext("main", { force, role }, () => previewRole(force, role));
 
@@ -333,16 +333,32 @@ export default function Screen(ctx: ComposeDslContext): ComposeNode {
   const validOptionalDate = (value: string) => !value.trim() || validCalendarDate(value);
   const validOptionalFullDate = (value: string) => !value.trim() || validCalendarDate(value, true);
 
-  // Legacy IDs may repeat. Use the position within the compared list for all
-  // operations including drafts. Never migrate or rewrite unrelated IDs.
+  // Legacy IDs can repeat. A row index belongs to one ordering of this page's list.
+  // Lock before the first await; after a removal even delayed callbacks from the
+  // old render must not write to the row now occupying the same index.
+  const eventList = ctx.useRef("eventList", { order: 0, busy: false });
+  const order = eventList.current.order;
+  const changingEvents = state(ctx, "changingEvents", false);
+  const eventAction = (run: () => Promise<void>, enabled = true) => ({
+    enabled: enabled && !changingEvents.value,
+    onClick: async () => {
+      if (!enabled || changingEvents.value || eventList.current.busy || order !== eventList.current.order) return;
+      eventList.current.busy = true;
+      changingEvents.set(true);
+      try { await run(); }
+      finally { eventList.current.busy = false; changingEvents.set(false); }
+    },
+  });
   const eventDrafts = ctx.useRef<Record<number, string>>("eventDrafts", {});
   const newEventRevision = ctx.useRef("newEventRevision", 0);
   const eventRevision = newEventRevision.current;
   const setEventDate = (index: number, value: string) => {
+    if (order !== eventList.current.order) return;
     eventDrafts.current = { ...eventDrafts.current, [index]: value };
     anniversaryDates.set(eventDrafts.current);
   };
   const removeEventDraft = (index: number) => {
+    eventList.current.order++;
     const remaining: Record<number, string> = {};
     for (const [key, value] of Object.entries(eventDrafts.current)) {
       const i = Number(key);
@@ -367,7 +383,7 @@ export default function Screen(ctx: ComposeDslContext): ComposeNode {
     }
   };
   const changeEventDate = async (index: number, remove = false): Promise<void> => {
-    const date = remove ? "" : (anniversaryDates.value[index] ?? anniversaries.value[index].date).trim();
+    const date = remove ? "" : (eventDrafts.current[index] ?? anniversaries.value[index].date).trim();
     const target = `anniversary-${index}`;
     if (!validOptionalDate(date)) {
       notify(target, "请填写有效日期（MM-DD 或 YYYY-MM-DD），或留空。"); return;
@@ -492,7 +508,7 @@ export default function Screen(ctx: ComposeDslContext): ComposeNode {
   const profileBefore = Object.prototype.hasOwnProperty.call(roleSettings.value.characterProfiles, selectedRole.value)
     ? roleSettings.value.characterProfiles[selectedRole.value] : null;
   const roleAction = async (id: string, action: () => Promise<Settings>, success: string, failure: string,
-    target = "roles", mode: "read" | "save" | "replace" = "read"): Promise<void> => {
+    target = "roles", mode: "read" | "save" | "replace" = "read", onSuccess?: (next: Settings) => void): Promise<void> => {
     if (!currentRole() || previewBusy.current || roleBusy.current || binding.current.pending) return;
     roleBusy.current = true; replacingRole.current = mode === "replace"; changingRole.set(true);
     try {
@@ -503,9 +519,22 @@ export default function Screen(ctx: ComposeDslContext): ComposeNode {
         if (mode === "save") roleSettings.set(next);
         notify("roles", "当前角色有新的未保存修改，已保留草稿。"); return;
       }
+      onSuccess?.(next);
       loadRole(id, next); notify(target, success);
     } catch (error) { notify(target, `${failure}: ${String(error)}`); }
     finally { roleBusy.current = false; replacingRole.current = false; changingRole.set(false); }
+  };
+  const moveToRole = async (index: number): Promise<void> => {
+    const event = anniversaries.value[index];
+    if (roleDirty.value || roleEventName.value || roleEventDate.value || (eventDrafts.current[index] ?? event.date) !== event.date) {
+      notify("anniversary", "请先保存或放弃角色草稿和公共日期修改。"); return;
+    }
+    // A role read may be newer than the public list still shown on this page.
+    await roleAction(selectedRole.value, () => moveEvent(selectedRole.value, index, anniversaries.value),
+      "已移入所选角色，不再作为公共纪念日注入。", "移动失败", "anniversary", "replace", next => {
+        anniversaries.set(next.anniversaries);
+        removeEventDraft(index);
+      });
   };
   const chooseRole = async (id: string): Promise<void> => {
     if (roleDirty.value || roleEventName.value || roleEventDate.value) {
@@ -706,9 +735,9 @@ export default function Screen(ctx: ComposeDslContext): ComposeNode {
         ctx.UI.TextField({ label: "纪念日名称", placeholder: "例如：相识日", value: anniversaryName.value, onValueChange: value => { newEventRevision.current++; anniversaryName.set(value); }, singleLine: true }),
         ctx.UI.TextField({ label: "纪念日日期", placeholder: "MM-DD 或 YYYY-MM-DD", value: anniversaryDate.value, onValueChange: value => { newEventRevision.current++; anniversaryDate.set(value); }, singleLine: true }),
         ...feedback("anniversary"),
-        ctx.UI.Button({ text: "添加纪念日", fillMaxWidth: true, onClick: addAnniversary }),
+        ctx.UI.Button({ text: "添加纪念日", fillMaxWidth: true, ...eventAction(addAnniversary) }),
         ...(anniversaries.value.length
-          ? anniversaries.value.map((event, eventIndex) => ctx.UI.Column({ key: `event-${eventIndex}-${event.id}`, fillMaxWidth: true, spacing: 8 }, [
+          ? anniversaries.value.map((event, eventIndex) => ctx.UI.Column({ key: `event-${order}-${eventIndex}-${event.id}`, fillMaxWidth: true, spacing: 8 }, [
               ctx.UI.Text({ text: event.name, style: "bodyMedium" }),
               ctx.UI.TextField({
                 label: "已保存的纪念日日期（留空不注入）",
@@ -718,22 +747,9 @@ export default function Screen(ctx: ComposeDslContext): ComposeNode {
                 singleLine: true,
               }),
               ...feedback(`anniversary-${eventIndex}`),
-              ctx.UI.Button({ text: "保存纪念日日期", fillMaxWidth: true, onClick: () => changeEventDate(eventIndex) }),
-              ctx.UI.Button({ text: "移入所选角色", enabled: !!selectedRole.value && !roleDirty.value && canAct,
-                onClick: async () => {
-                  if (roleDirty.value || roleEventName.value || roleEventDate.value || (anniversaryDates.value[eventIndex] ?? event.date) !== event.date) {
-                    notify("anniversary", "请先保存或放弃角色草稿和公共日期修改。"); return;
-                  }
-                  await roleAction(selectedRole.value, async () => {
-                    const next = await moveEvent(selectedRole.value, eventIndex, event);
-                    anniversaries.set(next.anniversaries); removeEventDraft(eventIndex);
-                    return next;
-                  }, "已移入所选角色，不再作为公共纪念日注入。", "移动失败", "anniversary", "replace");
-                } }),
-              ctx.UI.Button({
-                text: "删除",
-                onClick: () => changeEventDate(eventIndex, true),
-              }),
+              ctx.UI.Button({ text: "保存纪念日日期", fillMaxWidth: true, ...eventAction(() => changeEventDate(eventIndex)) }),
+              ctx.UI.Button({ text: "移入所选角色", ...eventAction(() => moveToRole(eventIndex), !!selectedRole.value && !roleDirty.value && canAct) }),
+              ctx.UI.Button({ text: "删除", ...eventAction(() => changeEventDate(eventIndex, true)) }),
             ]))
           : [ctx.UI.Text({ text: "尚未添加自定义纪念日。", style: "bodySmall", color: "onSurfaceVariant" })]),
       ]),
@@ -816,14 +832,14 @@ export default function Screen(ctx: ComposeDslContext): ComposeNode {
         onValueChange: editText("weatherRefreshIntervalMinutes"),
         singleLine: true,
       }),
-      ctx.UI.Text({ text: "默认 30 分钟；普通预览和聊天注入在有效期内复用天气缓存。", style: "bodySmall", color: "onSurfaceVariant" }),
+      ctx.UI.Text({ text: "默认 30 分钟。发消息不等待天气和定位；未就绪或已过期的项目本轮略过，采集成功后供后续消息使用。", style: "bodySmall", color: "onSurfaceVariant" }),
       ctx.UI.TextField({
         label: "定位刷新间隔（分钟，5–60）",
         value: locationRefreshInterval.value,
         onValueChange: editText("locationRefreshIntervalMinutes"),
         singleLine: true,
       }),
-      ctx.UI.Text({ text: "默认 10 分钟；自动模式按当前坐标复用地址解析，移动后自动切换；手动测试会强制刷新。", style: "bodySmall", color: "onSurfaceVariant" }),
+      ctx.UI.Text({ text: "默认 10 分钟。自动模式异步核对坐标，移动后新地点可能下一条才显示。预览会等待采集，手动测试会强制刷新。", style: "bodySmall", color: "onSurfaceVariant" }),
       ...feedback("refresh"),
       ctx.UI.Button({ text: "保存设置", fillMaxWidth: true, onClick: async () => { await saveText("refresh"); } }),
     ]),

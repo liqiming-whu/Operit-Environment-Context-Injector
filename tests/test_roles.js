@@ -110,11 +110,12 @@ global.ToolPkg = {
   await s.saveSettings({ userPregnancyStartDate: '' });
   dual = await s.buildEnvironmentPreview((await s.loadSettings()), false, card('a', '甲'));
   assert(dual.includes('用户甲:') && dual.includes('下次预计月经来潮') && dual.includes('甲: 孕'));
-  const publicEvent = (await s.loadSettings()).anniversaries[0];
-  await s.movePublicAnniversary('b', 0, publicEvent);
+  const publicEvents = (await s.loadSettings()).anniversaries;
+  await assert.rejects(s.movePublicAnniversary('b', 0, publicEvents[0]), /公共纪念日已变化/, 'a single row is not a list snapshot');
+  await s.movePublicAnniversary('b', 0, publicEvents);
   assert.equal((await s.loadSettings()).anniversaries.length, 0);
   assert.equal((await s.loadSettings()).characterProfiles.b.anniversaries.length, 2);
-  await assert.rejects(async () => s.movePublicAnniversary('a', 0, publicEvent));
+  await assert.rejects(s.movePublicAnniversary('a', 0, publicEvents), /公共纪念日已变化/);
   assert(!(await s.buildEnvironmentPreview((await s.loadSettings()), false, card('a'))).includes('公共日'));
   const prefsEdit = io.write;
   io.write = () => { throw new Error('mock save failure'); };
@@ -166,7 +167,7 @@ global.ToolPkg = {
   await s.saveCharacterProfile('a', { anniversaries: events('角色') });
   const allEvents = await s.buildEnvironmentPreview((await s.loadSettings()), false, card('a'));
   assert(allEvents.includes('公共99') && allEvents.includes('角色99'));
-  await assert.rejects(async () => s.movePublicAnniversary('a', 0, (await s.loadSettings()).anniversaries[0]));
+  await assert.rejects(s.movePublicAnniversary('a', 0, (await s.loadSettings()).anniversaries), /100 条上限/);
   await s.saveSettings({ anniversaries: [], characterProfiles: {}, pendingLegacyCharacter: null });
   console.log('ROLE_MIGRATION_ISOLATION_HOOKS_PASS');
 

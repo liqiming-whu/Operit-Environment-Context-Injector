@@ -77,17 +77,34 @@ const assertEnvironmentOnly = text => {
   assert(transient.startsWith(recall) && !transient.includes('【环境快照】'));
   assert(requests.every(x => x.method === 'chat.presentation' && 'chatId' in x.payload));
   assert(!JSON.stringify(requests).includes('用户原文'));
-  // A stalled provider may consume its budget, but must not swallow the other fields.
+  // A send must finish while the host location promise is still unresolved.
   await shared.saveSettings({ injectionTimeoutSeconds: 3, injectLocation: true, injectWeather: true });
-  Tools.System.getLocation = () => new Promise(() => {});
-  const started = Date.now();
-  const stalled = await hooks.finalize({ eventName: 'before_send_to_model', eventPayload: { ...turn, processedInput: '超时测试' } });
-  assert(stalled.includes('错误:') && stalled.includes('【当前电量】'));
-  assert(Date.now() - started < 3400);
-  Tools.System.getLocation = async () => ({ latitude: 30.612345, longitude: 114.212345 });
-  Tools.Net = { http({ url }) { throw new Error('HTTP failed ' + url); } };
-  const failed = await hooks.finalize({ eventName: 'before_send_to_model', eventPayload: { ...turn, processedInput: '网络故障' } });
-  assert(failed.includes('错误:') && !/30\.612|114\.212|https:/.test(failed));
+  let release, fixes = 0;
+  const pending = new Promise(resolve => { release = resolve; });
+  Tools.System.getLocation = () => { fixes++; return pending; };
+  const send = processedInput => hooks.finalize({ eventName: 'before_send_to_model', eventPayload: { ...turn, processedInput } });
+  const stalled = send('定位未返回');
+  let timer;
+  try {
+    const result = await Promise.race([stalled, new Promise((_, reject) => {
+      timer = setTimeout(() => reject(new Error('send waited for location')), 800);
+    })]);
+    assert.match(result, /【当前电量】/);
+    assert.doesNotMatch(result, /【当前位置】|【当前天气】|错误:|undefined/);
+    assert.match(await send('采集中再次发送'), /【当前电量】/);
+    assert.equal(fixes, 1);
+  } finally {
+    clearTimeout(timer);
+    Tools.Net = { http({ url }) { throw new Error('HTTP failed ' + url); } };
+    release({ latitude: 30.612345, longitude: 114.212345 });
+  }
+  await new Promise(resolve => setImmediate(resolve));
+  const failed = await send('网络故障');
+  assert.match(failed, /【当前电量】/);
+  assert.doesNotMatch(failed, /30\.612|114\.212|https:|undefined/);
+  const diagnostic = await shared.buildEnvironmentPreview(await shared.loadSettings(), true, { type:'character_card', id:'card-1', name:'甲' });
+  assert.match(diagnostic, /错误:/);
+  assert.doesNotMatch(diagnostic, /30\.612|114\.212|https:/);
   await shared.saveSettings({ injectLocation: false, injectWeather: false });
   await Promise.all([menu('toggle'), menu('toggle')]);
   assert.equal((await menu('create'))[0].isChecked, true);

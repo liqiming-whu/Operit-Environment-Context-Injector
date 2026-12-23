@@ -132,6 +132,67 @@ async function dates() {
   assert.deepEqual(collectAnniversaries({anniversaries:events},'2026-01-01','U','C').map(e=>e.nextDate),['2030-09-30','2026-02-28']);
   console.log('DUPLICATE_ID_DRAFT_CAP_CALENDAR_VALIDATION_PASS');
 }
+async function publicEventRaces() {
+  const rows = ['甲','乙','丙','丁'].map((name, i) => ({ id:'legacy', name, date:`0${i + 1}-01`, type:'anniversary' }));
+  const [a, b, c, d] = rows;
+  const label = '已保存的纪念日日期（留空不注入）', saveDate = '保存纪念日日期', move = '移入所选角色';
+  const fields = p => flatten(p.render()).filter(n => n.props.label === label).map(n => n.props);
+  const shown = p => fields(p).map(f => f.value);
+  await reset({ anniversaries:rows, boundCharacterCardIds:['card-a'] });
+  const left = page(), right = page(); await left.open(); await right.open();
+  right.edit(label,'08-18',2);
+  await left.click('删除',1);
+  // Even a fresh role read must not substitute its list for the rows still on screen.
+  await right.choose('card-a');
+  const afterDelete = stored.get('environment.settings');
+  await right.click(move,0);
+  assert.match(right.states.get('status'), /移动失败.*公共纪念日已变化/);
+  assert.equal(stored.get('environment.settings'), afterDelete);
+  assert.deepEqual(right.states.get('anniversaries'), rows);
+  assert.deepEqual(shown(right), [a.date,b.date,'08-18',d.date]);
+  await right.click(saveDate,2);
+  assert.equal(stored.get('environment.settings'), afterDelete);
+  // Same length, same first row, all IDs identical: compare every row in order.
+  for (const stale of [[a,d,c], [a,c,{ ...d, date:'12-12' }]]) {
+    await assert.rejects(shared.movePublicAnniversary('card-a',0,stale), /公共纪念日已变化/);
+  }
+  await assert.rejects(shared.saveSettings({anniversaries:[a,c,d]}, {anniversaries:rows}), /公共纪念日已变化/);
+  assert.equal(stored.get('environment.settings'), afterDelete);
+
+  await left.choose('card-a'); left.edit(label,'08-18',1);
+  await shared.saveSettings({ userName:'另一页修改' });
+  await left.click(move,0);
+  assert.deepEqual(shown(left), ['08-18',d.date]);
+  assert.equal(storedSettings().characterProfiles['card-a'].anniversaries[0].name, a.name);
+  await left.click(saveDate,0);
+  assert.deepEqual(storedSettings().anniversaries, [{ ...c, date:'08-18' },d]);
+  assert.equal(storedSettings().userName,'另一页修改');
+  console.log('PUBLIC_EVENT_FULL_LIST_MOVE_CONFLICT_PASS');
+
+  for (const action of ['删除', saveDate]) {
+    await reset({anniversaries:rows});
+    const p = page(); await p.open();
+    p.edit(label,'08-18',2);
+    if (action === saveDate) p.edit(label,'',0);
+    const remove = p.button(action,0).onClick, oldEdit = fields(p)[2].onValueChange;
+    const bridge = global.withContext; let requests = 0;
+    try {
+      global.withContext = (kind, env, fn) => {
+        if (env.changes?.anniversaries) requests++;
+        return bridge(kind, env, fn);
+      };
+      await Promise.all([remove(), remove()]);
+      await remove(); // same button dispatched again after the response
+      oldEdit('09-19'); // stale input at index 2 must not reach 丁
+      assert.equal(requests,1);
+    } finally { global.withContext = bridge; }
+    assert.deepEqual(storedSettings().anniversaries, [b,c,d]);
+    assert.deepEqual(shown(p), [b.date,'08-18',d.date]);
+    await p.click(saveDate,1);
+    assert.deepEqual(storedSettings().anniversaries, [b,{ ...c, date:'08-18' },d]);
+  }
+  console.log('PUBLIC_EVENT_DELETE_CLEAR_REPLAY_PASS');
+}
 async function failures() {
   stored.clear(); const fresh = page(); await fresh.open();
   assert(fresh.button(test).enabled); assert(!stored.has('environment.settings'));
@@ -169,6 +230,6 @@ async function failures() {
   console.log('FIRST_RUN_BAD_DATA_TIMEOUT_RETRY_EMPTY_PREVIEW_PASS');
 }
 async function run() {
-  await fields(); await concurrency(); await dates(); await failures();
+  await fields(); await concurrency(); await dates(); await publicEventRaces(); await failures();
 }
 run().catch(e => { console.error(e); process.exitCode = 1; });
