@@ -4,7 +4,14 @@ const chineseDays = require("../vendor/chinese-days.min.js");
 const DAY_MS = 86_400_000;
 const WEEKDAYS_ZH = ["日", "一", "二", "三", "四", "五", "六"];
 const NAGER_CACHE_TTL_MS = 12 * 60 * 60 * 1000;
-const nagerCache = new Map<string, { fetchedAt: number; value: any[] }>();
+type Holiday = { date: string; name: string };
+type CalendarOptions = { sending: boolean; force: boolean; deadline: number };
+type YearSample = { value?: Holiday[]; startedAt: number; expiresAt: number; task?: Promise<Holiday[]> };
+const nagerCache = new Map<string, YearSample>();
+
+export function resetInternationalCalendar(): void {
+  nagerCache.clear();
+}
 
 export type CalendarContext = {
   date: string;
@@ -68,10 +75,12 @@ function chinaCalendar(dateString: string): CalendarContext {
   if (!chineseDays?.getDayDetail || !chineseDays?.getLunarDate) throw new Error("chinese-days 未加载");
   const date = parseDate(dateString);
   if (!date) throw new Error("日历日期无效");
+  // chinese-days otherwise silently classifies unpublished years by weekday.
+  const covered = !!holidayNames(chineseDays.getDayDetail(dateString.slice(0, 4) + "-01-01")).localName;
   const detail = chineseDays.getDayDetail(dateString) || {};
   const names = holidayNames(detail);
-  const isWorkday = Boolean(chineseDays.isWorkday?.(dateString));
-  const isHoliday = Boolean(chineseDays.isHoliday?.(dateString));
+  const isWorkday = covered && Boolean(chineseDays.isWorkday?.(dateString));
+  const isHoliday = covered && Boolean(chineseDays.isHoliday?.(dateString));
   const adjustedWorkday = isWorkday && Boolean(names.localName);
   const namedHoliday = isHoliday && Boolean(names.localName);
   let nextHoliday: CalendarContext["nextHoliday"] = null;
@@ -87,7 +96,8 @@ function chinaCalendar(dateString: string): CalendarContext {
     date: dateString,
     countryCode: "CN",
     weekDayName: WEEKDAYS_ZH[date.getUTCDay()],
-    dayType: adjustedWorkday ? "调休工作日" : namedHoliday ? "节假日" : isWorkday ? "工作日" : "周末",
+    dayType: !covered ? "本年度节假日和调休安排尚未收录" :
+      adjustedWorkday ? "调休工作日" : namedHoliday ? "节假日" : isWorkday ? "工作日" : "周末",
     isHoliday,
     isWorkday,
     isAdjustedWorkday: adjustedWorkday,
@@ -98,36 +108,65 @@ function chinaCalendar(dateString: string): CalendarContext {
   };
 }
 
-async function fetchNagerYear(
+/** Start a bounded request on a miss. Only a preview waits for its result. */
+function nagerYear(
   year: number,
   countryCode: string,
-  httpJson: (url: string) => Promise<any>
-): Promise<any[]> {
+  httpJson: (url: string) => Promise<any>,
+  options: CalendarOptions
+): Holiday[] | Promise<Holiday[]> | undefined {
   const key = `${year}:${countryCode}`;
-  const cached = nagerCache.get(key);
-  if (cached && Date.now() - cached.fetchedAt < NAGER_CACHE_TTL_MS) return cached.value;
-  const value = await httpJson(`https://date.nager.at/api/v3/PublicHolidays/${year}/${encodeURIComponent(countryCode)}`);
-  if (!Array.isArray(value)) throw new Error("Nager.Date 返回结构无效");
-  nagerCache.set(key, { fetchedAt: Date.now(), value });
-  return value;
+  const now = Date.now();
+  const hit = nagerCache.get(key);
+  if (!options.force && hit && now >= hit.startedAt && now < hit.expiresAt) {
+    return hit.value ?? (options.sending ? undefined : hit.task);
+  }
+  const sample: YearSample = { startedAt: now, expiresAt: options.deadline };
+  nagerCache.set(key, sample);
+  const load = async (): Promise<Holiday[]> => {
+    const data = await httpJson(`https://date.nager.at/api/v3/PublicHolidays/${year}/${countryCode}`);
+    if (nagerCache.get(key) !== sample || Date.now() >= options.deadline) throw new Error("日历请求已过期");
+    if (!Array.isArray(data)) throw new Error("Nager.Date 返回结构无效");
+    const value = data.map(item => ({
+      date: safeText(item?.date, 10), name: safeText(item?.localName || item?.name, 120),
+    })).filter(item => item.name && parseDate(item.date)?.getUTCFullYear() === year)
+      .sort((left, right) => left.date.localeCompare(right.date));
+    sample.startedAt = Date.now();
+    sample.expiresAt = sample.startedAt + NAGER_CACHE_TTL_MS;
+    sample.value = value;
+    sample.task = undefined;
+    return value;
+  };
+  sample.task = load();
+  sample.task.catch(() => {
+    if (nagerCache.get(key) !== sample) return;
+    nagerCache.delete(key);
+    if (options.sending) console.warn("environment: background calendar unavailable");
+  });
+  return options.sending ? undefined : sample.task;
 }
 
 async function internationalCalendar(
   dateString: string,
   countryCode: string,
-  httpJson: (url: string) => Promise<any>
-): Promise<CalendarContext> {
+  httpJson: (url: string) => Promise<any>,
+  options: CalendarOptions
+): Promise<CalendarContext | undefined> {
   const date = parseDate(dateString);
   if (!date) throw new Error("日历日期无效");
   const year = date.getUTCFullYear();
-  const current = await fetchNagerYear(year, countryCode, httpJson);
-  const following = await fetchNagerYear(year + 1, countryCode, httpJson).catch(() => []);
-  const holidays = [...current, ...following]
-    .map(item => ({ date: safeText(item?.date, 10), name: safeText(item?.localName || item?.name, 120) }))
-    .filter(item => item.date && item.name)
-    .sort((left, right) => left.date.localeCompare(right.date));
-  const today = holidays.find(item => item.date === dateString);
-  const next = holidays.find(item => item.date > dateString);
+  for (const key of nagerCache.keys()) {
+    if (key !== `${year}:${countryCode}` && key !== `${year + 1}:${countryCode}`) nagerCache.delete(key);
+  }
+  // Capture both ready values before yielding. A missing following year does
+  // not hide a current-year holiday. Never chain a second request after disable.
+  const [current, following] = await Promise.all([
+    nagerYear(year, countryCode, httpJson, options),
+    Promise.resolve(nagerYear(year + 1, countryCode, httpJson, options)).catch(() => undefined),
+  ]);
+  if (!current) return undefined;
+  const today = current.find(item => item.date === dateString);
+  const next = current.find(item => item.date > dateString) ?? following?.[0];
   const weekend = date.getUTCDay() === 0 || date.getUTCDay() === 6;
   return {
     date: dateString,
@@ -147,11 +186,12 @@ async function internationalCalendar(
 export async function getCalendarContext(
   dateString: string,
   countryCode: string,
-  httpJson: (url: string) => Promise<any>
-): Promise<CalendarContext> {
+  httpJson: (url: string) => Promise<any>,
+  options: CalendarOptions = { sending: false, force: false, deadline: Date.now() + 10000 }
+): Promise<CalendarContext | undefined> {
   const normalizedDate = formatDate(parseDate(dateString) || new Date());
   const normalizedCountry = /^[A-Z]{2}$/.test(String(countryCode || "").toUpperCase()) ? String(countryCode).toUpperCase() : "CN";
   return normalizedCountry === "CN"
     ? chinaCalendar(normalizedDate)
-    : internationalCalendar(normalizedDate, normalizedCountry, httpJson);
+    : internationalCalendar(normalizedDate, normalizedCountry, httpJson, options);
 }

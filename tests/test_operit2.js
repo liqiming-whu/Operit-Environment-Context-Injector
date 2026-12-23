@@ -63,6 +63,20 @@ const assertEnvironmentOnly = text => {
   bindings.set(chatId, { kind: 'group', participants: [{ id: 'card-1', name: '角色甲' }] });
   const group = await input('群聊');
   assert(!group.includes('用户甲的生日') && !group.includes('角色甲的生日') && !group.includes('08-11'));
+  bindings.set(chatId, { kind: 'group', participants: [{ id: 'other', name: '角色甲' }] });
+  assert.equal(await input('执行者已不在群内'), null);
+  // The executor may still be the old card while the live binding reads model.
+  bindings.set(chatId, { kind: 'model', participants: [] });
+  const beforeMismatch = reads;
+  assert.equal(await input('旧角色不可退回普通模型'), null);
+  await shared.saveSettings({ persistInjectedContent: false });
+  assert.equal(await hooks.finalize({ eventName: 'before_send_to_model', eventPayload: { ...turn, processedInput: '临时模式' } }), null);
+  assert.equal(reads, beforeMismatch, 'no device sampling under a conflicting identity');
+  await shared.saveSettings({ persistInjectedContent: true });
+  const ordinary = { chatId, metadata: { executionContext: { chatId, participantId: 'model:chat' } } };
+  assert.match(await input('普通模型', ordinary), /用户甲的生日/);
+  assert.match(await input('无执行者的普通模型', {chatId}), /用户甲的生日/);
+  bindings.set(chatId, { kind: 'group', participants: [{ id: 'card-1', name: '角色甲' }] });
   await shared.saveSettings({ boundCharacterCardIds: ['card-1'] });
   assert.equal(await input('限制角色时不发到群聊'), null);
   bindings.set(chatId, { kind: 'model', participants: [] });

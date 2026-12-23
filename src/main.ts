@@ -1,6 +1,6 @@
 import { acknowledgeSnapshot, SNAPSHOT_PREFIX, SnapshotTrace } from "./snapshot";
 import toolboxUI from "./ui/index.ui.js";
-import { appendEnvironmentToMessage, containsEnvironmentAttachment, loadSettings, saveSettings, setEnvironmentBinding,
+import { appendEnvironmentToMessage, containsEnvironmentAttachment, currentSettingsRevision, loadSettings, saveSettings, setEnvironmentBinding,
   toggleInjection, saveCharacterProfile, importLegacyCharacter, movePublicAnniversary, buildEnvironmentPreview,
   type ActivePrompt } from "./shared";
 import { readChatRole, listCharacterCards, within } from "./host";
@@ -10,10 +10,18 @@ const SETTINGS_TITLE = {
   zh: "环境信息注入",
   en: "Environment Context Injection",
 };
+// Operit2's default pre-hook limit is 4 s. Include settings, role resolution,
+// device sampling and indexing in one shorter budget with room for the bridge.
+const SEND_BUDGET_MS = 3000;
 
 // Compose runs separately. Only JSON results, never configuration proxies, cross the bridge.
 export async function previewRole(force: boolean, role: ActivePrompt | null) {
-  return { content: await buildEnvironmentPreview(await loadSettings(), force, role ?? undefined) };
+  const revision = currentSettingsRevision();
+  const settings = await loadSettings();
+  if (revision !== currentSettingsRevision()) throw new Error("设置已变化，请重新预览");
+  const content = await buildEnvironmentPreview(settings, force, role ?? undefined);
+  if (revision !== currentSettingsRevision()) throw new Error("设置已变化，请重新预览");
+  return { content };
 }
 RuntimeContext.register({ loadSettings, saveSettings, setEnvironmentBinding, saveCharacterProfile, importLegacyCharacter,
   movePublicAnniversary, listCharacterCards, previewRole });
@@ -83,10 +91,11 @@ async function inject(input: ToolPkg.PromptInputHookEvent | ToolPkg.PromptFinali
   const text = String(p.processedInput ?? p.rawInput ?? "");
   if (!text.trim() || containsEnvironmentAttachment(text)) return null;
   const start = Date.now();
+  const revision = currentSettingsRevision();
   try {
     const settings = await within(loadSettings(), start + 2000);
-    if (!settings.masterEnabled || settings.persistInjectedContent !== persist) return null;
-    const deadline = start + settings.injectionTimeoutSeconds * 1000;
+    if (revision !== currentSettingsRevision() || !settings.masterEnabled || settings.persistInjectedContent !== persist) return null;
+    const deadline = start + Math.min(SEND_BUDGET_MS, settings.injectionTimeoutSeconds * 1000);
     const ctx = p.metadata?.executionContext;
     if (p.chatId && ctx?.chatId && p.chatId !== ctx.chatId) return null;
     const chatId = (ctx?.chatId || p.chatId || "").trim();
@@ -95,7 +104,9 @@ async function inject(input: ToolPkg.PromptInputHookEvent | ToolPkg.PromptFinali
       ? await within(readChatRole(chatId, ctx?.participantId), Math.min(deadline, Date.now() + 2000))
       : { type: "unknown", id: "", name: "" };
     if (!chatId && (settings.boundCharacterCardIds.length || Object.keys(settings.characterProfiles).length)) return null;
-    return await within(appendEnvironmentToMessage(text, role, settings, persist ? chatId : undefined, deadline), deadline);
+    if (revision !== currentSettingsRevision() || Date.now() >= deadline) return null;
+    const result = await within(appendEnvironmentToMessage(text, role, settings, persist ? chatId : undefined, deadline), deadline);
+    return revision === currentSettingsRevision() && Date.now() < deadline ? result : null;
   } catch {
     // Do not expose dependency errors, coordinates or personal settings in logs.
     console.warn("environment: skipping injection (context unavailable or timeout)");
@@ -108,14 +119,16 @@ export function onPromptFinalize(input: ToolPkg.PromptFinalizeHookEvent) { retur
 
 export async function onInputMenuToggle(input: ToolPkg.InputMenuToggleHookEvent): Promise<ToolPkg.InputMenuToggleDefinitionResult[]> {
   const action = String(input.eventPayload.action ?? "").toLowerCase();
-  if (action === "toggle") {
-    await toggleInjection();
+  if (action === "toggle") await toggleInjection();
+  if (action !== "create") return [];
+  try {
+    return [{
+      id: "environment_context_injection", icon: "public", title: "环境信息注入",
+      description: "注入现实环境、日历、纪念日和角色生理状态",
+      isChecked: (await loadSettings()).masterEnabled,
+    }];
+  } catch {
+    console.warn("environment: menu unavailable (settings unreadable)");
     return [];
   }
-  if (action !== "create") return [];
-  return [{
-    id: "environment_context_injection", icon: "public", title: "环境信息注入",
-    description: "注入现实环境、日历、纪念日和角色生理状态",
-    isChecked: (await loadSettings()).masterEnabled,
-  }];
 }

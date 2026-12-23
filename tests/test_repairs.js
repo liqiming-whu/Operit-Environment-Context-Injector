@@ -93,6 +93,36 @@ async function concurrency() {
   } finally { global.withContext = bridge; }
   console.log('BINDING_TRANSACTION_ROLE_RACE_PREVIEW_LOCK_PASS');
 }
+async function roleCallbacks() {
+  const event = (name, date) => ({ id:'legacy', name, date, type:'anniversary' });
+  await reset({ boundCharacterCardIds:['card-a','card-b'],
+    characterProfiles:{'card-a':{anniversaries:[event('甲','01-01'),event('乙','02-02')]}} });
+  const p = page(); await p.open(); await p.choose('card-a');
+  // All these callbacks were mounted together. Do not render again until save.
+  const tree = flatten(p.render());
+  const field = (label, index=0) => tree.filter(n => n.type === 'TextField' && n.props.label.startsWith(label))[index].props.onValueChange;
+  const click = text => tree.find(n => n.type === 'Button' && n.props.text === text).props.onClick();
+  const privacy = text => tree.find(n => n.type === 'Row' && n.children.some(c => c.type === 'Switch') &&
+    flatten(n).some(c => c.props.text === text)).children.find(c => c.type === 'Switch').props.onCheckedChange;
+  const hideBirthday = privacy('向本角色注入用户生日');
+  hideBirthday(false); privacy('向本角色注入用户生理状态')(false);
+  field('角色生日')('02-12'); field('角色周期天数')('29');
+  field('角色纪念日名称',1)('新乙'); field('角色纪念日日期',1)('03-03');
+  click('移除本角色纪念日');
+  field('角色纪念日日期',0)('04-04'); // stale row must not modify the surviving entry
+  field('新增角色纪念日名称')('丙'); field('新增角色纪念日日期')('05-05');
+  click('添加到角色草稿');
+  await click('保存本角色档案');
+  const saved = storedSettings().characterProfiles['card-a'];
+  assert.equal(saved.showUserBirthday,false); assert.equal(saved.showUserWellbeing,false);
+  assert.equal(saved.birthday,'02-12'); assert.equal(saved.cycleLength,29);
+  assert.deepEqual(saved.anniversaries.map(e=>[e.name,e.date]),[['新乙','03-03'],['丙','05-05']]);
+  await p.choose('card-b'); hideBirthday(false); await click('保存本角色档案');
+  assert.equal(p.states.get('roleDirty'),false);
+  assert.equal(p.states.get('roleDraft').showUserBirthday,true);
+  assert(!storedSettings().characterProfiles['card-b']);
+  console.log('ROLE_SAME_RENDER_PRIVACY_FIELDS_AND_STALE_ROWS_PASS');
+}
 async function dates() {
   const make = (name, date = '01-01') => ({ id:'legacy', type:'anniversary', name, date });
   await reset({anniversaries:[make('甲'),make('乙','02-01'),make('丙')]});
@@ -230,6 +260,6 @@ async function failures() {
   console.log('FIRST_RUN_BAD_DATA_TIMEOUT_RETRY_EMPTY_PREVIEW_PASS');
 }
 async function run() {
-  await fields(); await concurrency(); await dates(); await publicEventRaces(); await failures();
+  await fields(); await concurrency(); await roleCallbacks(); await dates(); await publicEventRaces(); await failures();
 }
 run().catch(e => { console.error(e); process.exitCode = 1; });

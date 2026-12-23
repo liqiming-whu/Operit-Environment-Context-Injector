@@ -31,6 +31,25 @@ global.Tools = {
     queue.push({resolve, reject, url});
   })},
 };
+async function delayedRole() {
+  for (const persist of [true, false]) {
+    await shared.saveSettings({ ...settings, persistInjectedContent:persist, locationMode:'auto',
+      injectTime:true, injectCalendar:true, countryCode:'JP' });
+    let release;
+    ToolPkg.callDependency = () => new Promise(resolve => { release = resolve; });
+    try {
+      const old = send(persist);
+      await tick(); assert(release);
+      await shared.saveSettings({ masterEnabled:false });
+      if (persist) await shared.saveSettings({ masterEnabled:true }); // A → B → A
+      release({kind:'card',participants:[role]});
+      assert.equal(await old,null);
+      await tick();
+      assert.equal(fixes.length + geo.length + reverse.length + forecasts.length,0);
+    } finally { ToolPkg.callDependency = callDependency; }
+  }
+  console.log('ASYNC_DISABLED_DURING_ROLE_LOOKUP_BOTH_HOOKS_PASS');
+}
 async function coldAndWarm() {
   await shared.saveSettings(settings);
   assert.equal(await send(), null, 'no empty attachment while collecting');
@@ -157,5 +176,5 @@ async function suspendedJob() {
   console.log('ASYNC_GEO_SUSPEND_RECOVERY_JOIN_PREVIEW_PASS');
 }
 (async () => {
-  await coldAndWarm(); await changedSettings(); await autoAndReceipts(); await timeoutAndDisable(); await suspendedJob();
+  await delayedRole(); await coldAndWarm(); await changedSettings(); await autoAndReceipts(); await timeoutAndDisable(); await suspendedJob();
 })().catch(e => {console.error(e);process.exitCode=1;});

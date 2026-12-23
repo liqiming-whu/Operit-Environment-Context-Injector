@@ -433,6 +433,10 @@ export default function Screen(ctx: ComposeDslContext): ComposeNode {
   const confirmClear = state(ctx, "confirmClearRole", false);
   const roleEventName = state(ctx, "roleEventName", "");
   const roleEventDate = state(ctx, "roleEventDate", "");
+  // Several callbacks can arrive before Compose renders the first edit.
+  // Merge against the live draft, never the value captured by those callbacks.
+  const liveRole = ctx.useRef("liveRoleDraft", { draft: roleDraft.value, name: "", date: "", order: 0 });
+  const roleOrder = liveRole.current.order;
 
   const loadPage = async (): Promise<void> => {
     // onLoad and rapid retry taps may share a render. Only failure unlocks a retry.
@@ -494,14 +498,35 @@ export default function Screen(ctx: ComposeDslContext): ComposeNode {
   };
   const editRole = (patch: Partial<CharacterProfile>): void => {
     if (!markRoleEdit()) return;
-    roleDraft.set({ ...roleDraft.value, ...patch }); roleDirty.set(true); confirmClear.set(false);
+    const draft = { ...liveRole.current.draft, ...patch };
+    liveRole.current = { ...liveRole.current, draft };
+    roleDraft.set(draft); roleDirty.set(true); confirmClear.set(false);
+  };
+  const editRoleEvent = (index: number, change: Partial<AnniversarySetting> | null) => {
+    if (roleOrder !== liveRole.current.order || session !== roleVersion.current.session) return;
+    const events = liveRole.current.draft.anniversaries;
+    if (!events[index]) return;
+    if (change) {
+      editRole({ anniversaries: events.map((item, i) => i === index ? { ...item, ...change } : item) });
+    } else {
+      if (binding.current.pending || replacingRole.current) return;
+      liveRole.current = { ...liveRole.current, order: roleOrder + 1 };
+      editRole({ anniversaries: events.filter((_, i) => i !== index) });
+    }
+  };
+  const editNewEvent = (key: "name" | "date", value: string) => {
+    if (!markRoleEdit()) return;
+    liveRole.current = { ...liveRole.current, [key]: value };
+    (key === "name" ? roleEventName : roleEventDate).set(value);
   };
   const roleName = (id: string): string => availableCharacterCards.value.find(c => c.id === id)?.name
     || roleSettings.value.characterProfiles[id]?.displayName || "未命名角色";
   const loadRole = (id: string, settings: EnvironmentInjectionSettings): void => {
     roleVersion.current = { session: roleVersion.current.session + 1, edits: 0 };
     selectedRole.set(id); roleSettings.set(settings);
-    roleDraft.set(normalizeCharacterProfile(Object.prototype.hasOwnProperty.call(settings.characterProfiles, id) ? settings.characterProfiles[id] : undefined));
+    const draft = normalizeCharacterProfile(Object.prototype.hasOwnProperty.call(settings.characterProfiles, id) ? settings.characterProfiles[id] : undefined);
+    liveRole.current = { draft, name: "", date: "", order: 0 };
+    roleDraft.set(draft);
     roleDirty.set(false); confirmClear.set(false); roleEventName.set(""); roleEventDate.set("");
     preview.set("角色已切换，请重新生成预览。");
   };
@@ -509,12 +534,14 @@ export default function Screen(ctx: ComposeDslContext): ComposeNode {
     ? roleSettings.value.characterProfiles[selectedRole.value] : null;
   const roleAction = async (id: string, action: () => Promise<Settings>, success: string, failure: string,
     target = "roles", mode: "read" | "save" | "replace" = "read", onSuccess?: (next: Settings) => void): Promise<void> => {
-    if (!currentRole() || previewBusy.current || roleBusy.current || binding.current.pending) return;
+    if (session !== roleVersion.current.session || (mode !== "save" && !currentRole()) ||
+        previewBusy.current || roleBusy.current || binding.current.pending) return;
+    const submittedEdits = roleVersion.current.edits;
     roleBusy.current = true; replacingRole.current = mode === "replace"; changingRole.set(true);
     try {
       const next = await action();
       if (!isSettingsSnapshot(next)) throw new Error("角色设置无效，请重新读取。");
-      if (!currentRole()) {
+      if (session !== roleVersion.current.session || submittedEdits !== roleVersion.current.edits) {
         // A keystroke arrived while reading. Never replace the draft with a late result.
         if (mode === "save") roleSettings.set(next);
         notify("roles", "当前角色有新的未保存修改，已保留草稿。"); return;
@@ -543,15 +570,15 @@ export default function Screen(ctx: ComposeDslContext): ComposeNode {
     await roleAction(id, read, "", "角色读取失败，请重试");
   };
   const saveRole = async (): Promise<void> => {
-    const p = roleDraft.value;
-    if (!selectedRole.value) return;
+    if (!selectedRole.value || session !== roleVersion.current.session) return;
+    const p = liveRole.current.draft;
     if (!validOptionalDate(p.birthday) || ![p.cycleStartDate, p.pregnancyStartDate].every(validOptionalFullDate)
       || !Number.isInteger(p.cycleLength) || p.cycleLength < 15 || p.cycleLength > 60
       || !Number.isInteger(p.periodDuration) || p.periodDuration < 1 || p.periodDuration > 14
       || p.anniversaries.some(e => !e.name.replace(/[<>]/g, "").trim() || !validOptionalDate(e.date))) {
       notify("roles", "请检查角色日期格式、周期（15–60）和持续天数（1–14）。"); return;
     }
-    if (roleEventName.value || roleEventDate.value) { notify("roles", "请先添加或清空待添加的角色纪念日。"); return; }
+    if (liveRole.current.name || liveRole.current.date) { notify("roles", "请先添加或清空待添加的角色纪念日。"); return; }
     await roleAction(selectedRole.value, () => writeProfile(selectedRole.value,
       { ...p, displayName: roleName(selectedRole.value) }, profileBefore), "本角色档案已保存。", "保存失败", "roles", "save");
   };
@@ -595,18 +622,20 @@ export default function Screen(ctx: ComposeDslContext): ComposeNode {
       roleSwitch("注入角色孕期", "pregnancyEnabled"), roleField("角色怀孕时间（YYYY-MM-DD）", "pregnancyStartDate"),
       roleSwitch("向本角色注入用户生日", "showUserBirthday"), roleSwitch("向本角色注入用户生理状态", "showUserWellbeing"),
       roleSwitch("注入本角色纪念日", "anniversariesEnabled"),
-      ...roleDraft.value.anniversaries.map((event, index) => ctx.UI.Column({ key: `role-event-${index}`, padding: 8, spacing: 8 }, [
-        ctx.UI.TextField({ label: "角色纪念日名称", value: event.name, onValueChange: name => editRole({ anniversaries: roleDraft.value.anniversaries.map((e, i) => i === index ? { ...e, name } : e) }) }),
-        ctx.UI.TextField({ label: "角色纪念日日期", value: event.date, onValueChange: date => editRole({ anniversaries: roleDraft.value.anniversaries.map((e, i) => i === index ? { ...e, date } : e) }) }),
-        ctx.UI.Button({ text: "移除本角色纪念日", onClick: () => editRole({ anniversaries: roleDraft.value.anniversaries.filter((_, i) => i !== index) }) }),
+      ...roleDraft.value.anniversaries.map((event, index) => ctx.UI.Column({ key: `role-event-${session}-${roleOrder}-${index}`, padding: 8, spacing: 8 }, [
+        ctx.UI.TextField({ label: "角色纪念日名称", value: event.name, onValueChange: name => editRoleEvent(index, { name }) }),
+        ctx.UI.TextField({ label: "角色纪念日日期", value: event.date, onValueChange: date => editRoleEvent(index, { date }) }),
+        ctx.UI.Button({ text: "移除本角色纪念日", onClick: () => editRoleEvent(index, null) }),
       ])),
-      ctx.UI.TextField({ label: "新增角色纪念日名称", value: roleEventName.value, onValueChange: value => { if (markRoleEdit()) roleEventName.set(value); } }),
-      ctx.UI.TextField({ label: "新增角色纪念日日期", value: roleEventDate.value, onValueChange: value => { if (markRoleEdit()) roleEventDate.set(value); } }),
+      ctx.UI.TextField({ label: "新增角色纪念日名称", value: roleEventName.value, onValueChange: value => editNewEvent("name", value) }),
+      ctx.UI.TextField({ label: "新增角色纪念日日期", value: roleEventDate.value, onValueChange: value => editNewEvent("date", value) }),
       ctx.UI.Button({ text: "添加到角色草稿", onClick: () => {
-        if (!currentRole() || binding.current.pending || replacingRole.current) return;
-        if (!roleEventName.value.replace(/[<>]/g, "").trim() || !roleEventDate.value.trim() || !validOptionalDate(roleEventDate.value)) { notify("roles", "请填写角色纪念日名称和日期。"); return; }
-        if (roleDraft.value.anniversaries.length >= 100) { notify("roles", "本角色纪念日已达 100 条上限。"); return; }
-        editRole({ anniversaries: [...roleDraft.value.anniversaries, { id: createAnniversaryId(roleDraft.value.anniversaries), name: roleEventName.value, date: roleEventDate.value, type: "anniversary" }] });
+        if (session !== roleVersion.current.session || binding.current.pending || replacingRole.current) return;
+        const { name, date, draft: { anniversaries: events } } = liveRole.current;
+        if (!name.replace(/[<>]/g, "").trim() || !date.trim() || !validOptionalDate(date)) { notify("roles", "请填写角色纪念日名称和日期。"); return; }
+        if (events.length >= 100) { notify("roles", "本角色纪念日已达 100 条上限。"); return; }
+        editRole({ anniversaries: [...events, { id: createAnniversaryId(events), name, date, type: "anniversary" }] });
+        liveRole.current = { ...liveRole.current, name: "", date: "" };
         roleEventName.set(""); roleEventDate.set("");
       } }),
       ctx.UI.Button({ text: "保存本角色档案", enabled: canAct, onClick: saveRole }),
@@ -638,7 +667,7 @@ export default function Screen(ctx: ComposeDslContext): ComposeNode {
           onValueChange: editText("injectionTimeoutSeconds"),
           singleLine: true,
         }),
-        ctx.UI.Text({ text: "允许 3–60 秒，默认 10 秒。", style: "bodySmall", color: "onSurfaceVariant" }),
+        ctx.UI.Text({ text: "预览和后台采集允许 3–60 秒，默认 10 秒。发送时插件最多等待 3 秒，宿主可设置更短的超时。", style: "bodySmall", color: "onSurfaceVariant" }),
         ...feedback("timeout"),
         ctx.UI.Button({ text: "保存设置", fillMaxWidth: true, onClick: async () => { await saveText("timeout"); } }),
       ]),
@@ -722,7 +751,7 @@ export default function Screen(ctx: ComposeDslContext): ComposeNode {
       ctx.UI.Column({ padding: { horizontal: 14, vertical: 12 }, spacing: 8 }, [
         ctx.UI.TextField({ label: "用户名称", placeholder: "例如：小明", value: userName.value, onValueChange: editText("userName"), singleLine: true }),
         ctx.UI.TextField({ label: "国家/地区代码", placeholder: "CN", value: countryCode.value, onValueChange: editText("countryCode"), singleLine: true }),
-        ctx.UI.Text({ text: "CN 使用内置 chinese-days；其他两字母代码使用 Nager.Date 公共 API。", style: "bodySmall", color: "onSurfaceVariant" }),
+        ctx.UI.Text({ text: "CN 使用内置 chinese-days。其他地区通过 Nager.Date 异步获取，未就绪时本轮略过日历。", style: "bodySmall", color: "onSurfaceVariant" }),
         ctx.UI.TextField({ label: "用户生日", placeholder: "MM-DD 或 YYYY-MM-DD；留空不注入", value: userBirthday.value, onValueChange: editText("userBirthday"), singleLine: true }),
         ...feedback("identity"),
         ctx.UI.Button({ text: "保存名称、地区和生日", fillMaxWidth: true, onClick: async () => { await saveText("identity"); } }),

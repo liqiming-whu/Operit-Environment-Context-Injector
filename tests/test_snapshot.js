@@ -252,6 +252,32 @@ const snap = s => { assert.equal(typeof s,'string'); assert.match(s,/【环境�
   assert.equal(await send(recovery), null);
   console.log('SNAPSHOT_FAILED_PREPARE_REBASE_AND_RESTART_PASS');
 
+  // An ordinary attachment has no token. Even without a receipt, restart
+  // must not resurrect A once the unindexed B may be in the conversation.
+  const noToken = 'no-token';
+  level = 80;
+  await receipt(snap(await send(noToken)), noToken);
+  level = 65;
+  const outstanding = snap(await send(noToken));
+  level = 70;
+  const random = api.binary.randomHex;
+  try {
+    api.binary.randomHex = () => { throw new Error('no token'); };
+    const plain = snap(await send(noToken));
+    assert.match(plain,/70%/);
+    assert.doesNotMatch(plain,/snapshot1_/);
+  } finally { api.binary.randomHex = random; }
+  const cleared = saved.get('snapshots.entries').find(e => e.chat === noToken);
+  assert(!cleared?.confirmed && !cleared?.pending.length);
+  shared = reload();
+  await receipt(outstanding, noToken, 'user', now+1);
+  level = 80;
+  const replacement = snap(await send(noToken));
+  await receipt(replacement, noToken, 'user', now+2);
+  assert.equal(await send(noToken), null);
+  assert.equal(await send(race), null);
+  console.log('SNAPSHOT_RANDOM_ID_FAILURE_DURABLE_INVALIDATION_PASS');
+
   const first = snap(await send());
   const retry = snap(await send()); // same millisecond, no receipt (cancelled)
   assert.notEqual(first,retry);

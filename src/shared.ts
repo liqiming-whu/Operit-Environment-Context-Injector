@@ -1,10 +1,10 @@
-import { invalidateSnapshot, prepareSnapshot, SNAPSHOT_NOTE, SNAPSHOT_PREFIX, SnapshotTrace } from "./snapshot";
-import { serialQueue, within } from "./host";
+import { discardSnapshot, invalidateSnapshot, prepareSnapshot, SNAPSHOT_NOTE, SNAPSHOT_PREFIX, SnapshotTrace } from "./snapshot";
+import { storageQueue, within } from "./host";
 export type ActivePrompt = { type: "character_card" | "character_group" | "unknown"; id: string; name: string };
 const ATTACHMENT_ID_PREFIX = "environment_context_bundle_";
 const ATTACHMENT_FILE_PREFIX = "Environment:";
 
-import { getCalendarContext, type CalendarContext } from "./calendar";
+import { getCalendarContext, resetInternationalCalendar, type CalendarContext } from "./calendar";
 import {
   calculatePregnancyStatus,
   validCalendarDate,
@@ -264,11 +264,16 @@ function sanitizeSettings(input?: Partial<EnvironmentInjectionSettings> | null, 
   };
 }
 
-const serialized = serialQueue();
+const serialized = storageQueue();
+// Kept in this runtime only. A Hook holds one immutable settings snapshot,
+// but must not start fresh work under a policy that was revoked mid-read.
+let settingsRevision = 0;
+export function currentSettingsRevision(): number { return settingsRevision; }
 // Only a genuinely absent key should receive first-run defaults. An explicit
 // empty value, an array or a malformed bridge result is not a usable form.
 const initialSettings = JSON.stringify(DEFAULT_SETTINGS);
-const openSettings = () => within(PluginConfig.use("environment", { settings: initialSettings, preV3: "" }), Date.now() + 2000);
+const openSettings = (deadline: number) =>
+  within(PluginConfig.use("environment", { settings: initialSettings, preV3: "" }), deadline);
 
 function record(value: unknown): value is Record<string, unknown> {
   return !!value && typeof value === "object" && !Array.isArray(value);
@@ -290,25 +295,33 @@ function decode(raw: string): EnvironmentInjectionSettings {
   return sanitizeSettings(data);
 }
 export function loadSettings(): Promise<EnvironmentInjectionSettings> {
-  return serialized(async () => decode((await openSettings()).settings));
+  return serialized(async deadline => decode((await openSettings(deadline)).settings));
 }
 
 // A single JSON value keeps profile IDs opaque, even when a key is "__proto__".
 function changeSettings(change: (current: EnvironmentInjectionSettings) => Partial<EnvironmentInjectionSettings>) {
-  return serialized(async () => {
-    const config = await openSettings();
+  return serialized(async deadline => {
+    const config = await openSettings(deadline);
+    ensureDeadline(deadline);
     const raw = config.settings;
     const current = decode(raw);
     const next = sanitizeSettings({ ...current, ...change(current) });
+    // Retire jobs before the first write, including while a flush is pending.
+    // Never let an A → B → A switch revive an older request.
+    if (JSON.stringify(current) !== JSON.stringify(next)) settingsRevision++;
+    if (geoKey(current) !== geoKey(next)) geoSession = undefined;
+    if (current.masterEnabled !== next.masterEnabled || current.injectCalendar !== next.injectCalendar ||
+        current.countryCode !== next.countryCode || current.injectionTimeoutSeconds !== next.injectionTimeoutSeconds) {
+      resetInternationalCalendar();
+    }
     if (raw && Number(JSON.parse(raw).schemaVersion || 0) < 3 && !config.preV3) {
       config.preV3 = raw;
       await PluginConfig.flush(config);
+      ensureDeadline(deadline);
     }
     config.settings = JSON.stringify(next);
     try { await PluginConfig.flush(config); }
     catch (error) { config.settings = raw; throw error; }
-    // Drop the old owner even across an off → on or A → B → A between sends.
-    if (geoKey(current) !== geoKey(next)) geoSession = undefined;
     return next;
   });
 }
@@ -559,18 +572,22 @@ function ensureDeadline(deadlineMs: number): void {
 async function httpJson(url: string, deadlineMs: number, timeoutCapSeconds = 5, headers: Record<string, string> = {}): Promise<any> {
   ensureDeadline(deadlineMs);
   const timeout = Math.max(1, Math.min(timeoutCapSeconds, secondsRemaining(deadlineMs)));
-  const response = await within(Promise.resolve().then(() => Tools.Net.http({
-    url,
-    method: "GET",
-    headers: {
-      Accept: "application/json",
-      "User-Agent": "Operit-Environment-Context-Injection/1.0",
-      ...headers,
-    },
-    connect_timeout: timeout,
-    read_timeout: timeout,
-    validateStatus: false,
-  })), deadlineMs).catch(() => { throw new Error("网络请求失败或超时"); });
+  let response;
+  try {
+    // Dispatch in the same turn as the caller's session check.
+    response = await within(Tools.Net.http({
+      url,
+      method: "GET",
+      headers: {
+        Accept: "application/json",
+        "User-Agent": "Operit-Environment-Context-Injection/1.0",
+        ...headers,
+      },
+      connect_timeout: timeout,
+      read_timeout: timeout,
+      validateStatus: false,
+    }), deadlineMs);
+  } catch { throw new Error("网络请求失败或超时"); }
   const status = Number(response.statusCode);
   if (!Number.isFinite(status) || status < 200 || status >= 300) throw new Error(`HTTP ${status}`);
   const body = String(response.content || "").trim();
@@ -665,8 +682,9 @@ async function resolveLocation(settings: EnvironmentInjectionSettings, session: 
 
   ensureDeadline(deadlineMs);
   const timeout = Math.max(1, Math.min(secondsRemaining(deadlineMs), settings.injectionTimeoutSeconds));
-  const raw = await within(Promise.resolve().then(() => Tools.System.getLocation(settings.usePreciseLocation, timeout, false)), deadlineMs)
-    .catch(() => { throw new Error("设备定位失败或超时，请检查定位权限"); });
+  let raw;
+  try { raw = await within(Tools.System.getLocation(settings.usePreciseLocation, timeout, false), deadlineMs); }
+  catch { throw new Error("设备定位失败或超时，请检查定位权限"); }
   const latitude = Number(raw?.latitude);
   const longitude = Number(raw?.longitude);
   if (raw?.latitude == null || raw?.longitude == null || !Number.isFinite(latitude) || !Number.isFinite(longitude) ||
@@ -959,8 +977,11 @@ export async function buildEnvironmentContent(
   purpose: "preview" | "send" = "preview"
 ): Promise<string> {
   const settings = sanitizeSettings(settingsInput || await loadSettings(), 200);
-  // Reserve time for formatting and recording the candidate after a slow provider.
-  const deadlineMs = deadline === undefined ? Date.now() + settings.injectionTimeoutSeconds * 1000 : deadline - 350;
+  // Background requests and previews keep the configured collection budget.
+  // The send path only waits for local data, reserving time for the index.
+  const deadlineMs = Date.now() + settings.injectionTimeoutSeconds * 1000;
+  const deviceDeadline = deadline === undefined ? deadlineMs : deadline - 350;
+  const sending = purpose === "send";
   const today = currentDateString(sampledAt);
   const userLabel = settings.userName || "用户";
   const characterLabel = clean(activeCharacterName, 80) || settings.characterName || "角色";
@@ -968,14 +989,20 @@ export async function buildEnvironmentContent(
   const now = new Date(sampledAt);
   const timeContent = settings.injectTime ? buildTimeBlock(now) : "";
   const dateContent = settings.injectDate ? buildDateBlock(now) : "";
-  let calendarContent = "";
-  const geo = geoForTurn(settings, deadlineMs, forceRefresh, purpose === "send");
+  const geo = geoForTurn(settings, deadlineMs, forceRefresh, sending);
+  const calendar = settings.injectCalendar
+    ? getCalendarContext(today, settings.countryCode, url => httpJson(url, deadlineMs, 8),
+      { sending, force: forceRefresh, deadline: deadlineMs })
+      .then(value => value ? calendarBlock(value) : "")
+      .catch(error => `日历错误: ${clean(error instanceof Error ? error.message : error, 240)}`)
+    : "";
   let batteryContent = "";
   let deviceContent = "";
 
   if (settings.injectBattery || settings.injectDevice) {
     try {
-      const info = await within(Tools.System.getDeviceInfo(), Math.min(deadlineMs, Date.now() + 2000));
+      ensureDeadline(deviceDeadline);
+      const info = await within(Tools.System.getDeviceInfo(), Math.min(deviceDeadline, Date.now() + 2000));
       if (settings.injectDevice) deviceContent = readDeviceBlock(info, settings.customDeviceName);
       if (settings.injectBattery) batteryContent = readBatteryBlock(info);
     } catch (error) {
@@ -984,14 +1011,7 @@ export async function buildEnvironmentContent(
     }
   }
   const { weather: weatherContent, location: locationContent } = await geo;
-  if (settings.injectCalendar) {
-    try {
-      const calendar = await getCalendarContext(today, settings.countryCode, url => httpJson(url, deadlineMs, 8));
-      calendarContent = calendarBlock(calendar);
-    } catch (error) {
-      calendarContent = `日历错误: ${clean(error instanceof Error ? error.message : error, 240)}`;
-    }
-  }
+  const calendarContent = await calendar;
 
   const realityDetails = [timeContent, dateContent, calendarContent, weatherContent, locationContent, batteryContent, deviceContent]
     .filter(content => content.trim());
@@ -1055,22 +1075,24 @@ export async function appendEnvironmentToMessage(
       const token = CryptoJS.binary.randomHex(16);
       if (typeof token === "string" && /^[a-f0-9]{32}$/i.test(token)) id = SNAPSHOT_PREFIX + token;
     } catch { /* no token: ordinary attachment, no comparison baseline */ }
-    if (!id) {
-      invalidateSnapshot(persistentChatId!, "");
-      console.warn("environment: snapshot id unavailable; sending full attachment");
-    }
   }
   const tag = buildAttachment(body, id);
   if (typeof tag !== "string" || !tag.startsWith(`<attachment id="${ATTACHMENT_ID_PREFIX}`) || !tag.endsWith("</attachment>")) {
     console.warn("environment: invalid attachment; input unchanged");
     return null;
   }
-  if (persistentChatId && id) {
+  const attached = `${input}${/\s$/.test(input) ? "" : " "}${tag}`;
+  if (persist && persistentChatId) {
     const scope = JSON.stringify([activePrompt?.type || "", activePrompt?.id || ""]);
     const trace = new SnapshotTrace();
     try {
       // Reserve time for the already built attachment if the index stalls.
       const cutoff = Math.min((deadline ?? Infinity) - 50, Date.now() + 2000);
+      if (!id) {
+        console.warn("environment: snapshot id unavailable; sending full attachment");
+        await within(discardSnapshot(persistentChatId, trace), cutoff);
+        return attached;
+      }
       const decision = await within(prepareSnapshot(persistentChatId, scope, content, sampledAt,
         currentDateString(sampledAt), id, tag, trace), cutoff);
       if (decision === "unchanged") {
@@ -1087,5 +1109,5 @@ export async function appendEnvironmentToMessage(
       console.warn(`environment: snapshot index unavailable; ${trace.failure(error)}; sending full attachment`);
     }
   }
-  return `${input}${/\s$/.test(input) ? "" : " "}${tag}`;
+  return attached;
 }

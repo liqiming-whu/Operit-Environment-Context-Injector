@@ -18,9 +18,19 @@ const SETTINGS_TITLE = {
     zh: "环境信息注入",
     en: "Environment Context Injection",
 };
+// Operit2's default pre-hook limit is 4 s. Include settings, role resolution,
+// device sampling and indexing in one shorter budget with room for the bridge.
+const SEND_BUDGET_MS = 3000;
 // Compose runs separately. Only JSON results, never configuration proxies, cross the bridge.
 async function previewRole(force, role) {
-    return { content: await (0, shared_1.buildEnvironmentPreview)(await (0, shared_1.loadSettings)(), force, role ?? undefined) };
+    const revision = (0, shared_1.currentSettingsRevision)();
+    const settings = await (0, shared_1.loadSettings)();
+    if (revision !== (0, shared_1.currentSettingsRevision)())
+        throw new Error("设置已变化，请重新预览");
+    const content = await (0, shared_1.buildEnvironmentPreview)(settings, force, role ?? undefined);
+    if (revision !== (0, shared_1.currentSettingsRevision)())
+        throw new Error("设置已变化，请重新预览");
+    return { content };
 }
 RuntimeContext.register({ loadSettings: shared_1.loadSettings, saveSettings: shared_1.saveSettings, setEnvironmentBinding: shared_1.setEnvironmentBinding, saveCharacterProfile: shared_1.saveCharacterProfile, importLegacyCharacter: shared_1.importLegacyCharacter,
     movePublicAnniversary: shared_1.movePublicAnniversary, listCharacterCards: host_1.listCharacterCards, previewRole });
@@ -85,11 +95,12 @@ async function inject(input, persist) {
     if (!text.trim() || (0, shared_1.containsEnvironmentAttachment)(text))
         return null;
     const start = Date.now();
+    const revision = (0, shared_1.currentSettingsRevision)();
     try {
         const settings = await (0, host_1.within)((0, shared_1.loadSettings)(), start + 2000);
-        if (!settings.masterEnabled || settings.persistInjectedContent !== persist)
+        if (revision !== (0, shared_1.currentSettingsRevision)() || !settings.masterEnabled || settings.persistInjectedContent !== persist)
             return null;
-        const deadline = start + settings.injectionTimeoutSeconds * 1000;
+        const deadline = start + Math.min(SEND_BUDGET_MS, settings.injectionTimeoutSeconds * 1000);
         const ctx = p.metadata?.executionContext;
         if (p.chatId && ctx?.chatId && p.chatId !== ctx.chatId)
             return null;
@@ -100,7 +111,10 @@ async function inject(input, persist) {
             : { type: "unknown", id: "", name: "" };
         if (!chatId && (settings.boundCharacterCardIds.length || Object.keys(settings.characterProfiles).length))
             return null;
-        return await (0, host_1.within)((0, shared_1.appendEnvironmentToMessage)(text, role, settings, persist ? chatId : undefined, deadline), deadline);
+        if (revision !== (0, shared_1.currentSettingsRevision)() || Date.now() >= deadline)
+            return null;
+        const result = await (0, host_1.within)((0, shared_1.appendEnvironmentToMessage)(text, role, settings, persist ? chatId : undefined, deadline), deadline);
+        return revision === (0, shared_1.currentSettingsRevision)() && Date.now() < deadline ? result : null;
     }
     catch {
         // Do not expose dependency errors, coordinates or personal settings in logs.
@@ -112,15 +126,19 @@ function onPromptInput(input) { return inject(input, true); }
 function onPromptFinalize(input) { return inject(input, false); }
 async function onInputMenuToggle(input) {
     const action = String(input.eventPayload.action ?? "").toLowerCase();
-    if (action === "toggle") {
+    if (action === "toggle")
         await (0, shared_1.toggleInjection)();
-        return [];
-    }
     if (action !== "create")
         return [];
-    return [{
-            id: "environment_context_injection", icon: "public", title: "环境信息注入",
-            description: "注入现实环境、日历、纪念日和角色生理状态",
-            isChecked: (await (0, shared_1.loadSettings)()).masterEnabled,
-        }];
+    try {
+        return [{
+                id: "environment_context_injection", icon: "public", title: "环境信息注入",
+                description: "注入现实环境、日历、纪念日和角色生理状态",
+                isChecked: (await (0, shared_1.loadSettings)()).masterEnabled,
+            }];
+    }
+    catch {
+        console.warn("environment: menu unavailable (settings unreadable)");
+        return [];
+    }
 }

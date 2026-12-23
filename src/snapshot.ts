@@ -1,4 +1,4 @@
-import { serialQueue } from "./host";
+import { serialQueue, storageQueue, within } from "./host";
 
 // Only small comparison records cross QuickJS invocations. Never cache chat text,
 // the generated environment body, or an unconfirmed value as the baseline.
@@ -94,81 +94,87 @@ async function probeDispatch() {
   } catch { console.warn("environment: snapshot dispatch probe rejected"); }
 }
 
-// Only overlapping transactions need to wait. Do not keep a settled promise
-// across Hook calls or rely on a .then(job) callback to deliver a decision.
-let tail: Promise<void> | undefined;
+// Entries for all conversations share one file and must be committed serially.
+const serializeIndex = storageQueue();
 
 // Keep a bounded list, not dynamic property names derived from chat IDs. Commit a
 // receipt and consume its pending token in a single top-level config assignment.
 const transactEnvironmentSnapshot = async (chat: string, token: string, trace: SnapshotTrace,
   action: (entry: Entry) => Decision): Promise<Decision> => {
   trace.enterTransaction();
-  const previous = tail;
-  let release!: () => void;
-  const current = new Promise<void>(resolve => { release = resolve; });
-  tail = current;
-  try {
-    if (previous) await previous;
-    trace.stage = "config.open";
-    const config = await PluginConfig.use("snapshots", { entries: [] as Entry[] });
-    trace.stage = "config.read";
-    const raw = config.entries;
-    const all = Array.isArray(raw) ? raw : [];
-    const old = all.find(e => e?.chat === chat);
-    const entry: Entry = { chat,
-      pending: Array.isArray(old?.pending) ? old.pending.slice(-MAX_PENDING).filter(validCandidate) : [] };
-    if (validConfirmed(old?.confirmed)) entry.confirmed = old.confirmed;
-    const barrier = uncertain.get(chat);
-    const hadIndex = !!entry.confirmed || entry.pending.length > 0;
-    if (barrier) {
-      // A delayed transaction for the fallback itself can still be confirmed.
-      // All pre-failure tokens must stop being eligible as baselines.
-      delete entry.confirmed;
-      entry.pending = entry.pending.filter(c => c.id === barrier.id);
-    }
-    trace.stage = "compare";
-    let result = action(entry);
-    if (barrier && hadIndex && result === "ignored" && !entry.pending.length) {
-      // Receipt for an unindexed fallback: durably discard the stale baseline
-      // now, even if the app restarts before the next send.
-      result = "invalidated";
-    }
-    if (result === "pending" || result === "confirmed" || result === "invalidated") {
-      trace.stage = "config.assign";
-      config.entries = [entry, ...all.filter(e => e && e.chat !== chat).slice(0, 127)];
-      trace.stage = "config.flush";
-      try { await PluginConfig.flush(config); }
-      catch (error) {
-        trace.stage = "config.restore";
-        config.entries = all;
+  return serializeIndex(async deadline => {
+    try {
+      trace.stage = "config.open";
+      const config = await within(PluginConfig.use("snapshots", { entries: [] as Entry[] }), deadline);
+      if (Date.now() >= deadline) throw new Error("snapshot read timed out");
+      trace.stage = "config.read";
+      const raw = config.entries;
+      const all = Array.isArray(raw) ? raw : [];
+      const old = all.find(e => e?.chat === chat);
+      const entry: Entry = { chat,
+        pending: Array.isArray(old?.pending) ? old.pending.slice(-MAX_PENDING).filter(validCandidate) : [] };
+      if (validConfirmed(old?.confirmed)) entry.confirmed = old.confirmed;
+      const barrier = uncertain.get(chat);
+      const hadIndex = !!entry.confirmed || entry.pending.length > 0;
+      if (barrier) {
+        // A delayed transaction for the fallback itself can still be confirmed.
+        // All pre-failure tokens must stop being eligible as baselines.
+        delete entry.confirmed;
+        entry.pending = entry.pending.filter(c => c.id === barrier.id);
+      }
+      trace.stage = "compare";
+      let result = action(entry);
+      if (barrier && hadIndex && result === "ignored" && !entry.pending.length) {
+        // Receipt for an unindexed fallback: durably discard the stale baseline
+        // now, even if the app restarts before the next send.
+        result = "invalidated";
+      }
+      if (result === "pending" || result === "confirmed" || result === "invalidated") {
+        trace.stage = "config.assign";
+        config.entries = [entry, ...all.filter(e => e && e.chat !== chat).slice(0, 127)];
         trace.stage = "config.flush";
-        throw error;
+        try { await PluginConfig.flush(config); }
+        catch (error) {
+          trace.stage = "config.restore";
+          config.entries = all;
+          trace.stage = "config.flush";
+          throw error;
+        }
+        // Check proxy visibility only. This is not a separate read from disk.
+        trace.stage = "config.verify";
+        const first = config.entries?.[0];
+        if (first?.chat !== chat || (result === "invalidated" ? !!first.confirmed || first.pending?.length !== 0
+          : result === "confirmed"
+          ? first.confirmed?.id !== entry.confirmed?.id
+          : first.pending?.[entry.pending.length - 1]?.id !== entry.pending[entry.pending.length - 1].id)) {
+          throw new Error("snapshot assignment not visible");
+        }
+        // A pending replacement has no confirmed state on disk. Until its own
+        // receipt, all subsequent prepares will therefore keep sending in full.
+        if (barrier && uncertain.get(chat) === barrier) uncertain.delete(chat);
       }
-      // Check proxy visibility only. This is not a separate read from disk.
-      trace.stage = "config.verify";
-      const first = config.entries?.[0];
-      if (first?.chat !== chat || (result === "invalidated" ? !!first.confirmed || first.pending?.length !== 0
-        : result === "confirmed"
-        ? first.confirmed?.id !== entry.confirmed?.id
-        : first.pending?.[entry.pending.length - 1]?.id !== entry.pending[entry.pending.length - 1].id)) {
-        throw new Error("snapshot assignment not visible");
-      }
-      // A pending replacement has no confirmed state on disk. Until its own
-      // receipt, all subsequent prepares will therefore keep sending in full.
-      if (barrier && uncertain.get(chat) === barrier) uncertain.delete(chat);
+      if (result !== "ignored") trace.stage = "result";
+      trace.completeTransaction(result);
+      return result;
+    } catch (error) {
+      // Close the race with the next waiter before releasing the transaction.
+      if (!uncertain.has(chat)) invalidateSnapshot(chat, token);
+      throw error;
     }
-    if (result !== "ignored") trace.stage = "result";
-    trace.completeTransaction(result);
-    return result;
-  } catch (error) {
-    // Close the race with the next waiter before releasing the transaction.
-    if (!uncertain.has(chat)) invalidateSnapshot(chat, token);
-    throw error;
-  } finally {
-    if (tail === current) tail = undefined;
-    release();
-  }
+  });
 };
+
+/** A fallback without a token cannot receive a snapshot receipt. Persist the
+ * invalidation before returning its attachment, even if the user cancels it. */
+export async function discardSnapshot(chat: string, trace: SnapshotTrace): Promise<void> {
+  invalidateSnapshot(chat, "");
+  trace.beginTransaction("prepare");
+  // The barrier removes the old baseline and all outstanding candidates.
+  // With no prior index the ignored transaction needs no disk write.
+  const result = await transactEnvironmentSnapshot(chat, "", trace, () => "ignored");
+  trace.verifyReturn(result);
+}
+
 function validState(v: any): v is State {
   return !!v && /^[a-f0-9]{32}$/.test(v.signature) && (v.battery === null ||
     (Number.isInteger(v.battery) && v.battery >= 0 && v.battery <= 100));
